@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@fontsource/fira-sans": "5.3.1",
     "@starknet-io/get-starknet-discovery": "6.0.6",
     "@starknet-io/get-starknet-wallet-standard": "6.0.6",
     "@starknet-io/types-js": "0.10.4",

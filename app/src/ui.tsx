@@ -1,0 +1,176 @@
+import { useEffect, useRef, type ReactNode } from 'react';
+
+type IconProps = { size?: number };
+
+function Svg({ size = 20, children }: IconProps & { children: ReactNode }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.7}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {children}
+    </svg>
+  );
+}
+
+export const IconLock = (p: IconProps) => (
+  <Svg {...p}>
+    <rect x="4.5" y="10.5" width="15" height="10" rx="2.5" />
+    <path d="M8 10.5V8a4 4 0 0 1 8 0v2.5" />
+  </Svg>
+);
+
+export const IconStack = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M12 4 3.5 8.5 12 13l8.5-4.5L12 4Z" />
+    <path d="m3.5 12.5 8.5 4.5 8.5-4.5" />
+    <path d="m3.5 16.5 8.5 4.5 8.5-4.5" />
+  </Svg>
+);
+
+export const IconChart = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M4 19h16" />
+    <path d="m5 15 4.5-5 3.5 3 6-7" />
+  </Svg>
+);
+
+export const IconEye = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z" />
+    <circle cx="12" cy="12" r="2.8" />
+  </Svg>
+);
+
+/** Fine diagonal threads: the veil drawn over an identity. */
+export const IconVeil = (p: IconProps) => (
+  <Svg {...p}>
+    <circle cx="12" cy="12" r="8.5" />
+    <path d="m7 17.5 9.5-9.5M5.2 13.8l8.6-8.6M10.2 18.8l8.6-8.6" />
+  </Svg>
+);
+
+export const IconChevron = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="m6.5 9.5 5.5 5.5 5.5-5.5" />
+  </Svg>
+);
+
+export const IconArrowDown = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M12 5v14M6.5 13.5 12 19l5.5-5.5" />
+  </Svg>
+);
+
+export const IconClose = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M6.5 6.5l11 11M17.5 6.5l-11 11" />
+  </Svg>
+);
+
+export const IconCopy = (p: IconProps) => (
+  <Svg {...p}>
+    <rect x="8.5" y="8.5" width="11" height="11" rx="2.5" />
+    <path d="M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2" />
+  </Svg>
+);
+
+export const IconOut = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M10 5H6.5A1.5 1.5 0 0 0 5 6.5v11A1.5 1.5 0 0 0 6.5 19h11a1.5 1.5 0 0 0 1.5-1.5V14" />
+    <path d="M13.5 4.5h6v6M19.5 4.5 11 13" />
+  </Svg>
+);
+
+export type TokenKind = 'strk' | 'xstrk' | 'sy' | 'pt' | 'yt';
+
+const MARK_TEXT: Record<TokenKind, string> = { strk: '', xstrk: '', sy: 'SY', pt: 'PT', yt: 'YT' };
+
+/**
+ * Token marks. PT is solid and YT is a ring: the fixed part and the part that moves.
+ * STRK and xSTRK share the Starknet sparkle; xSTRK sits on teal.
+ */
+export function TokenMark({ kind, size = 32 }: { kind: TokenKind; size?: number }) {
+  const sparkle = kind === 'strk' || kind === 'xstrk';
+  return (
+    <span className={`mark mark-${kind}`} style={{ width: size, height: size }} aria-hidden="true">
+      {sparkle ? (
+        <svg viewBox="0 0 24 24" width={size * 0.55} height={size * 0.55}>
+          <path
+            d="M12 3.5c.6 4.6 3.9 7.9 8.5 8.5-4.6.6-7.9 3.9-8.5 8.5-.6-4.6-3.9-7.9-8.5-8.5 4.6-.6 7.9-3.9 8.5-8.5Z"
+            fill="currentColor"
+          />
+        </svg>
+      ) : (
+        MARK_TEXT[kind]
+      )}
+      {kind === 'xstrk' && <span className="mark-badge">x</span>}
+    </span>
+  );
+}
+
+export function PairMark({ size = 32 }: { size?: number }) {
+  return (
+    <span className="pair" aria-hidden="true">
+      <TokenMark kind="pt" size={size} />
+      <TokenMark kind="yt" size={size} />
+    </span>
+  );
+}
+
+/** A modal panel: a bottom sheet on phones, a centred dialog on wider screens. */
+export function Sheet(props: { title: string; onClose: () => void; children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const { onClose } = props;
+
+  useEffect(() => {
+    const previous = document.activeElement as HTMLElement | null;
+    ref.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      previous?.focus();
+    };
+  }, [onClose]);
+
+  return (
+    <div className="scrim" onClick={onClose}>
+      <div
+        className="sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-label={props.title}
+        tabIndex={-1}
+        ref={ref}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="sheet-head">
+          <h2>{props.title}</h2>
+          <button type="button" className="icon-button" onClick={onClose} aria-label="Close">
+            <IconClose />
+          </button>
+        </div>
+        {props.children}
+      </div>
+    </div>
+  );
+}
+
+export async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
