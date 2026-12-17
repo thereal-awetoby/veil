@@ -261,9 +261,15 @@ export function App() {
               <span>xSTRK rate</span>
               <span className="value">{state ? `1 xSTRK = ${formatUnits(state.rate)} STRK` : '…'}</span>
             </div>
+            {state && state.rate < state.index && (
+              <p className="note">
+                The xSTRK rate is below its high of {formatUnits(state.index)} STRK. Until it recovers, each PT redeems
+                for less than 1 STRK and YT earns nothing.
+              </p>
+            )}
           </section>
 
-          {user && balances && market && (
+          {user && balances && market && state && (
             <section className="block">
               <div className="row">
                 <span>STRK</span>
@@ -297,7 +303,13 @@ export function App() {
                   </span>
                 </div>
               )}
-              {balances.pt > 0n && <p className="note">Your PT redeems for {formatUnits(balances.pt, 2)} STRK at maturity.</p>}
+              {balances.pt > 0n && (
+                <p className="note">
+                  {state.rate >= state.index
+                    ? `Your PT redeems for ${formatUnits(balances.pt, 2)} STRK at maturity.`
+                    : `Your PT redeems for ${formatUnits((balances.pt * state.rate) / state.index, 2)} STRK at today's xSTRK rate.`}
+                </p>
+              )}
             </section>
           )}
 
