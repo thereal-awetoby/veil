@@ -1,4 +1,4 @@
-export const APP_NAME = 'Fixed xSTRK';
+export const APP_NAME = 'Veil';
 
 /** The market's YT contract. SY, PT, xSTRK and STRK are read from it. Set after deploying. */
 export const YT_ADDRESS = '';
