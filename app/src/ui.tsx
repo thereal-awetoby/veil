@@ -89,9 +89,9 @@ export const IconOut = (p: IconProps) => (
   </Svg>
 );
 
-export type TokenKind = 'strk' | 'xstrk' | 'sy' | 'pt' | 'yt';
+export type TokenKind = 'strk' | 'xstrk' | 'sy' | 'pt' | 'yt' | 'lp';
 
-const MARK_TEXT: Record<TokenKind, string> = { strk: '', xstrk: '', sy: 'SY', pt: 'PT', yt: 'YT' };
+const MARK_TEXT: Record<TokenKind, string> = { strk: '', xstrk: '', sy: 'SY', pt: 'PT', yt: 'YT', lp: 'LP' };
 
 /**
  * Token marks. PT is solid and YT is a ring: the fixed part and the part that moves.

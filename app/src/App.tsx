@@ -3,11 +3,14 @@ import { ActionPanel, type ActionTab, type Mode, type PrivateBalances, type Run 
 import { APP_NAME, EXPLORER_URL, NETWORK_NAME, SIMULATED_APY, YT_ADDRESS } from './config';
 import { Market } from './Market';
 import { Portfolio, type Activity } from './Portfolio';
+import { impliedApy, type PoolState } from './lib/amm';
+import { boardEnabled, loadOffers, type Offer } from './lib/board';
 import {
   Reverted,
   loadBalances,
   loadMarket,
   loadMarketState,
+  loadPoolState,
   toAddress,
   waitForTx,
   type Balances,
@@ -50,6 +53,8 @@ export function App() {
 
   const [market, setMarket] = useState<MarketInfo | null>(null);
   const [state, setState] = useState<MarketState | null>(null);
+  const [pool, setPool] = useState<PoolState | null>(null);
+  const [offers, setOffers] = useState<Offer[]>([]);
   const [balances, setBalances] = useState<Balances | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -67,6 +72,13 @@ export function App() {
   const [status, setStatus] = useState<Status | null>(null);
   const [activity, setActivity] = useState<Activity[]>([]);
   const nextId = useRef(1);
+
+  // Confirmations clear themselves; errors and pending notes stay until dismissed.
+  useEffect(() => {
+    if (status?.tone !== 'ok') return;
+    const id = window.setTimeout(() => setStatus((s) => (s === status ? null : s)), 6000);
+    return () => window.clearTimeout(id);
+  }, [status]);
 
   const user = account?.address ?? null;
   const holder = mode === 'private' ? (shadow?.address ?? null) : user;
@@ -86,12 +98,17 @@ export function App() {
   const refresh = useCallback(async () => {
     if (!market) return;
     try {
-      const [nextState, nextBalances, nextShadow] = await Promise.all([
+      const [nextState, nextPool, nextOffers, nextBalances, nextShadow] = await Promise.all([
         loadMarketState(market),
+        market.pool ? loadPoolState(market.pool) : Promise.resolve(null),
+        boardEnabled() ? loadOffers() : Promise.resolve([]),
         user && mode === 'public' ? loadBalances(market, user) : Promise.resolve(undefined),
         shadowAddress && mode === 'private' ? loadBalances(market, shadowAddress) : Promise.resolve(undefined),
       ]);
       setState(nextState);
+      // An empty pool cannot quote; treat it as not set up.
+      setPool(nextPool && nextPool.totalLp > 0n ? nextPool : null);
+      setOffers(nextOffers);
       if (nextBalances) setBalances(nextBalances);
       if (nextShadow) setShadowBalances(nextShadow);
       setLoadError(null);
@@ -287,7 +304,29 @@ export function App() {
   }
 
   const canSign = !!user && onChain && !busy && !resolving;
-  const shared = market && state ? { mode, market, state, user, holder, held, privateBalances, canSign, run } : null;
+  const shared =
+    market && state
+      ? {
+          mode,
+          market,
+          state,
+          pool,
+          user,
+          holder,
+          held,
+          privateBalances,
+          canSign,
+          run,
+          connect: openConnect,
+          showPrivate: () => void showPrivate(),
+          readingPrivate,
+          offers,
+          showOffers: () => {
+            setView('market');
+            window.setTimeout(() => document.querySelector('.offers')?.scrollIntoView({ behavior: 'smooth' }), 50);
+          },
+        }
+      : null;
 
   return (
     <div className="app" data-mode={mode}>
@@ -345,36 +384,16 @@ export function App() {
       ) : (
         <main className="grid" data-view={view}>
           <div className="area in-lock area-identity">
-            <Identity
-              mode={mode}
-              market={shared.market}
-              holder={holder}
-              held={held}
-              connected={!!user}
-            />
+            <Identity mode={mode} market={shared.market} pool={pool} holder={holder} held={held} connected={!!user} />
           </div>
           <div className="area in-lock area-action">
-            <ActionPanel
-              {...shared}
-              tab={tab}
-              setTab={setTab}
-              connect={openConnect}
-              showPrivate={() => void showPrivate()}
-              readingPrivate={readingPrivate}
-            />
+            <ActionPanel {...shared} tab={tab} setTab={setTab} />
           </div>
           <div className="area in-portfolio area-portfolio">
-            <Portfolio
-              {...shared}
-              readingPrivate={readingPrivate}
-              showPrivate={() => void showPrivate()}
-              open={openAction}
-              connect={openConnect}
-              activity={activity}
-            />
+            <Portfolio {...shared} open={openAction} activity={activity} />
           </div>
           <div className="area in-market area-market">
-            <Market market={shared.market} state={shared.state} />
+            <Market {...shared} />
           </div>
           {loadError && <p className="problem area-note">Could not refresh: {loadError}</p>}
         </main>
@@ -464,6 +483,7 @@ export function App() {
 function Identity(props: {
   mode: Mode;
   market: MarketInfo;
+  pool: PoolState | null;
   holder: string | null;
   held: Balances | null;
   connected: boolean;
@@ -501,10 +521,10 @@ function Identity(props: {
         <>
           <div className="identity-label">Fixed until {formatDate(market.expiry)}</div>
           <div className="identity-figure">
-            {formatRate(SIMULATED_APY)} <span className="unit">a year</span>
+            {formatRate(props.pool ? impliedApy(props.pool) : SIMULATED_APY)} <span className="unit">a year</span>
           </div>
           <div className="identity-meta">
-            <span className="tag">Simulated</span>
+            {!props.pool && <span className="tag">Simulated</span>}
             <span>{props.connected ? 'Nothing locked yet.' : 'Connect a wallet to lock it.'}</span>
           </div>
         </>

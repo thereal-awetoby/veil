@@ -1,0 +1,209 @@
+/**
+ * The PT/SY market's maths, step for step as contracts/src/market_math.cairo (Pendle V2's
+ * curve), with the same integer rounding. Quotes made here match the contract until the pool,
+ * the index or the time moves.
+ */
+
+const ONE = 10n ** 18n;
+const ONE_36 = 10n ** 36n;
+const LN2_36 = 693147180559945309417232121458176568n;
+const SQRT2_36 = 1414213562373095048801688724209698079n;
+const HALF_SQRT2_36 = 707106781186547524400844362104849039n;
+const YEAR = 31536000n;
+const MAX_PROPORTION = 960000000000000000n;
+const MAX_EXP_INPUT = 40n * ONE;
+
+export type PoolState = {
+  totalPt: bigint;
+  totalSy: bigint;
+  totalLp: bigint;
+  lastLnImpliedRate: bigint;
+  scalarRoot: bigint;
+  lnFeeRateRoot: bigint;
+  reserveFeePercent: bigint;
+  expiry: number;
+};
+
+/** Division truncating toward zero, as the contract's signed maths does. */
+function tdiv(a: bigint, b: bigint): bigint {
+  return a / b;
+}
+
+export function ln(x: bigint): bigint {
+  if (x <= 0n) throw new Error('ln of zero');
+  let m = x * ONE;
+  let k = 0n;
+  while (m >= SQRT2_36) {
+    m /= 2n;
+    k += 1n;
+  }
+  while (m < HALF_SQRT2_36) {
+    m *= 2n;
+    k -= 1n;
+  }
+  const negative = m < ONE_36;
+  const z = negative ? ((ONE_36 - m) * ONE_36) / (m + ONE_36) : ((m - ONE_36) * ONE_36) / (m + ONE_36);
+  const z2 = (z * z) / ONE_36;
+  let sum = z;
+  let term = z;
+  for (let n = 1n; ; n += 1n) {
+    term = (term * z2) / ONE_36;
+    if (term === 0n) break;
+    sum += term / (2n * n + 1n);
+  }
+  const total = k * LN2_36 + (negative ? -2n * sum : 2n * sum);
+  return tdiv(total, ONE);
+}
+
+export function exp(x: bigint): bigint {
+  if (x < 0n || x > MAX_EXP_INPUT) throw new Error('exp input out of range');
+  const x36 = x * ONE;
+  const k = x36 / LN2_36;
+  const r = x36 - k * LN2_36;
+  let sum = ONE_36;
+  let term = ONE_36;
+  for (let n = 1n; ; n += 1n) {
+    term = (term * r) / ONE_36 / n;
+    if (term === 0n) break;
+    sum += term;
+  }
+  return (sum * 2n ** k) / ONE;
+}
+
+const syToAsset = (index: bigint, sy: bigint) => (sy * index) / ONE;
+const assetToSy = (index: bigint, asset: bigint) => (asset * ONE) / index;
+const assetToSyUp = (index: bigint, asset: bigint) => (asset * ONE + index - 1n) / index;
+
+function logProportion(p: bigint): bigint {
+  if (p >= ONE) throw new Error('Market: proportion is one');
+  return ln((p * ONE) / (ONE - p));
+}
+
+function curveRate(p: bigint, rateScalar: bigint, anchor: bigint): bigint {
+  const rate = tdiv(logProportion(p) * ONE, rateScalar) + anchor;
+  if (rate < ONE) throw new Error('Market: rate below one');
+  return rate;
+}
+
+function rateFromLn(lnRate: bigint, t: bigint): bigint {
+  return exp((lnRate * t) / YEAR);
+}
+
+type Pre = { t: bigint; rateScalar: bigint; totalAsset: bigint; anchor: bigint; feeRate: bigint };
+
+function preCompute(s: PoolState, index: bigint, now: number): Pre {
+  if (now >= s.expiry) throw new Error('Market: expired');
+  const t = BigInt(s.expiry - now);
+  const rateScalar = (s.scalarRoot * YEAR) / t;
+  const totalAsset = syToAsset(index, s.totalSy);
+  if (s.totalPt === 0n || totalAsset === 0n) throw new Error('Market: no liquidity');
+  const newRate = rateFromLn(s.lastLnImpliedRate, t);
+  const p = (s.totalPt * ONE) / (s.totalPt + totalAsset);
+  const anchor = newRate - tdiv(logProportion(p) * ONE, rateScalar);
+  return { t, rateScalar, totalAsset, anchor, feeRate: rateFromLn(s.lnFeeRateRoot, t) };
+}
+
+/** SY to the trader for `netPt` PT to the trader (positive buys PT). Negative means paid. */
+function calcTrade(s: PoolState, c: Pre, index: bigint, netPt: bigint): bigint {
+  if (netPt > 0n && s.totalPt <= netPt) throw new Error('Market: not enough PT');
+  const p = ((s.totalPt - netPt) * ONE) / (s.totalPt + c.totalAsset);
+  if (p > MAX_PROPORTION) throw new Error('Market: proportion too high');
+  const rate = curveRate(p, c.rateScalar, c.anchor);
+  const preAsset = -tdiv(netPt * ONE, rate);
+  let fee: bigint;
+  if (netPt > 0n) {
+    if ((rate * ONE) / c.feeRate < ONE) throw new Error('Market: rate below one');
+    fee = (-preAsset * (c.feeRate - ONE)) / ONE;
+  } else {
+    fee = (preAsset * (c.feeRate - ONE)) / c.feeRate;
+  }
+  const toAccount = preAsset - fee;
+  return toAccount < 0n ? -assetToSyUp(index, -toAccount) : assetToSy(index, toAccount);
+}
+
+/** SY received for selling `ptIn` PT. */
+export function quoteSellPt(s: PoolState, index: bigint, now: number, ptIn: bigint): bigint {
+  return calcTrade(s, preCompute(s, index, now), index, -ptIn);
+}
+
+/** SY cost of buying `ptOut` PT. */
+export function quoteBuyPt(s: PoolState, index: bigint, now: number, ptOut: bigint): bigint {
+  return -calcTrade(s, preCompute(s, index, now), index, ptOut);
+}
+
+/** Largest amount for which `fits` holds, by bisection. `fits` is monotone and true at 0. */
+function largest(fits: (x: bigint) => boolean, upper: bigint): bigint {
+  let lo = 0n;
+  let hi = upper;
+  while (hi - lo > 1n) {
+    const mid = (lo + hi) / 2n;
+    let ok = false;
+    try {
+      ok = fits(mid);
+    } catch {
+      ok = false;
+    }
+    if (ok) lo = mid;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** Most PT that `sy` SY buys. */
+export function ptForSy(s: PoolState, index: bigint, now: number, sy: bigint): bigint {
+  return largest((pt) => quoteBuyPt(s, index, now, pt) <= sy, s.totalPt);
+}
+
+/** SY needed to buy `yt` YT through the router: mint cost minus what the PT sells for. */
+export function ytCost(s: PoolState, index: bigint, now: number, yt: bigint): bigint {
+  return (yt * ONE + index - 1n) / index - quoteSellPt(s, index, now, yt);
+}
+
+/** Most YT that `sy` SY buys. */
+export function ytForSy(s: PoolState, index: bigint, now: number, sy: bigint): bigint {
+  return largest((yt) => ytCost(s, index, now, yt) <= sy, s.totalPt * 4n + 1n);
+}
+
+/** SY received for selling `yt` YT through the router. */
+export function quoteSellYt(s: PoolState, index: bigint, now: number, yt: bigint): bigint {
+  return (yt * ONE) / index - quoteBuyPt(s, index, now, yt);
+}
+
+/** The pool's fixed rate as an APY fraction, e.g. 0.065. */
+export function impliedApy(s: PoolState): number {
+  return Number(exp(s.lastLnImpliedRate) - ONE) / 1e18;
+}
+
+/** STRK per PT now, before fees and price impact. */
+export function ptPrice(s: PoolState, now: number): number {
+  const t = BigInt(Math.max(1, s.expiry - now));
+  return 1e18 / Number(rateFromLn(s.lastLnImpliedRate, t));
+}
+
+/** Annual rate earned by turning `strkIn` into `ptOut` PT held to `expiry`. */
+export function lockedApy(strkIn: bigint, ptOut: bigint, expiry: number, now: number): number {
+  if (strkIn === 0n || ptOut === 0n) return 0;
+  const years = Math.max(1, expiry - now) / Number(YEAR);
+  return Math.pow(Number((ptOut * 10n ** 9n) / strkIn) / 1e9, 1 / years) - 1;
+}
+
+/** LP minted by the router's add_liquidity for `sy` SY: split into PT, then deposit. */
+export function quoteAddLiquidity(s: PoolState, index: bigint, sy: bigint): { lp: bigint; yt: bigint } {
+  if (s.totalLp === 0n) return { lp: 0n, yt: 0n };
+  const totalAsset = syToAsset(index, s.totalSy);
+  const split = (sy * s.totalPt) / (s.totalPt + totalAsset);
+  const pt = syToAsset(index, split);
+  const byPt = (pt * s.totalLp) / s.totalPt;
+  const bySy = ((sy - split) * s.totalLp) / s.totalSy;
+  return { lp: byPt < bySy ? byPt : bySy, yt: pt };
+}
+
+export function quoteRemoveLiquidity(s: PoolState, lp: bigint): { sy: bigint; pt: bigint } {
+  if (s.totalLp === 0n) return { sy: 0n, pt: 0n };
+  return { sy: (lp * s.totalSy) / s.totalLp, pt: (lp * s.totalPt) / s.totalLp };
+}
+
+/** Takes `bps` basis points off an amount, for slippage limits. */
+export function less(amount: bigint, bps: bigint): bigint {
+  return (amount * (10000n - bps)) / 10000n;
+}

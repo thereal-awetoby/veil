@@ -3,6 +3,16 @@ export const APP_NAME = 'Veil';
 /** The market's YT contract. SY, PT, xSTRK and STRK are read from it. Set after deploying. */
 export const YT_ADDRESS = '';
 
+/** PT/SY pool (Market) and its Router. Leave empty until both are deployed and seeded. */
+export const MARKET_ADDRESS = '';
+export const ROUTER_ADDRESS = '';
+
+/** Offer board for fixed-price PT. Leave empty to hide offers. */
+export const BOARD_ADDRESS = '';
+
+/** Slippage limits in basis points: buying PT pays a fixed SY amount, so keep it tight. */
+export const SLIPPAGE_BPS = { buyPt: 2n, buyYt: 10n, sell: 50n } as const;
+
 export const NETWORK_NAME = 'Sepolia';
 /** SN_SEPOLIA */
 export const CHAIN_ID = '0x534e5f5345504f4c4941';
@@ -14,7 +24,7 @@ export const EXPLORER_URL = 'https://sepolia.voyager.online';
 export const FEE_RESERVE = 10n ** 18n;
 
 /**
- * Fixed rate shown by "Lock this rate" until the PT/SY pool exists, labelled as simulated.
+ * Fixed rate shown by "Lock this rate" while no pool is set, labelled as simulated.
  * 6.5% is the approximate xSTRK APY from the research.
  */
 export const SIMULATED_APY = 0.065;

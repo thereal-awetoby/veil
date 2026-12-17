@@ -1,25 +1,50 @@
-import { useState, type ChangeEvent, type ReactNode } from 'react';
+import { useMemo, useState, type ChangeEvent, type ReactNode } from 'react';
 import type { Call, STRK20_ACTION } from 'starknet';
-import { FEE_RESERVE, SIMULATED_APY } from './config';
+import { FEE_RESERVE, SIMULATED_APY, SLIPPAGE_BPS } from './config';
 import {
+  impliedApy,
+  less,
+  lockedApy,
+  ptForSy,
+  quoteSellPt,
+  quoteSellYt,
+  ytForSy,
+  type PoolState,
+} from './lib/amm';
+import {
+  buyPtCalls,
+  buyYtCalls,
   claimCalls,
   loadMarketState,
+  loadPoolState,
   previewStrkDeposit,
   pyFromSy,
   readClaimable,
   redeemCalls,
+  sellPtCalls,
+  sellYtCalls,
   splitCalls,
   syFromPy,
   type Balances,
   type Market,
   type MarketState,
 } from './lib/chain';
-import { lockFromPrivate, lockFromShadow, runInShadow } from './lib/private';
-import { ONE, formatDate, formatPercent, formatRate, formatRounded, formatUnits, parseUnits, toInputText } from './lib/units';
-import { IconArrowDown, IconChevron, PairMark, Sheet, TokenMark } from './ui';
+import { priceToApy, type Offer } from './lib/board';
+import { lockFromPrivate, lockFromShadow, runInShadow, spendInShadow } from './lib/private';
+import {
+  ONE,
+  formatDate,
+  formatPercent,
+  formatRate,
+  formatRounded,
+  formatUnits,
+  parseUnits,
+  toInputText,
+} from './lib/units';
+import { IconArrowDown, IconChevron, PairMark, Sheet, TokenMark, type TokenKind } from './ui';
 
 export type Mode = 'public' | 'private';
-export type ActionTab = 'lock' | 'redeem' | 'claim';
+export type ActionTab = 'lock' | 'trade' | 'redeem' | 'claim';
 
 export type Tx = { kind: 'public'; calls: Call[] } | { kind: 'private'; actions: STRK20_ACTION[] };
 export type Run = (label: string, build: () => Promise<Tx>) => Promise<boolean>;
@@ -31,6 +56,8 @@ export type ActionProps = {
   mode: Mode;
   market: Market;
   state: MarketState;
+  /** Pool state when the PT/SY pool is set up. */
+  pool: PoolState | null;
   /** The connected wallet. */
   user: string | null;
   /** The address that acts: the wallet in public mode, the shadow account in private mode. */
@@ -45,37 +72,47 @@ export type ActionProps = {
   /** Asks the wallet to share the private balance. */
   showPrivate: () => void;
   readingPrivate: boolean;
+  /** Open PT offers on the board, best rate first. */
+  offers: Offer[];
+  /** Shows the offer board. */
+  showOffers: () => void;
 };
 
-const TABS: { id: ActionTab; label: string }[] = [
-  { id: 'lock', label: 'Lock' },
-  { id: 'redeem', label: 'Redeem' },
-  { id: 'claim', label: 'Claim' },
-];
+const now = () => Math.floor(Date.now() / 1000);
 
 export function ActionPanel(props: ActionProps & { tab: ActionTab; setTab: (tab: ActionTab) => void }) {
   const { tab, setTab, ...rest } = props;
+  const tabs: { id: ActionTab; label: string }[] = [
+    { id: 'lock', label: 'Lock' },
+    ...(rest.pool ? [{ id: 'trade' as const, label: 'Trade' }] : []),
+    { id: 'redeem', label: rest.pool && !rest.state.expired ? 'Exit' : 'Redeem' },
+    { id: 'claim', label: 'Claim' },
+  ];
+  const current = tabs.some((t) => t.id === tab) ? tab : 'lock';
   return (
     <div className="panel">
       <div className="segments" role="group" aria-label="Action">
-        {TABS.map((t) => (
+        {tabs.map((t) => (
           <button
             key={t.id}
             type="button"
-            aria-pressed={t.id === tab}
-            className={t.id === tab ? 'segment on' : 'segment'}
+            aria-pressed={t.id === current}
+            className={t.id === current ? 'segment on' : 'segment'}
             onClick={() => setTab(t.id)}
           >
             {t.label}
           </button>
         ))}
       </div>
-      {tab === 'lock' && <LockForm {...rest} />}
-      {tab === 'redeem' && <RedeemForm {...rest} />}
-      {tab === 'claim' && <ClaimForm {...rest} />}
+      {current === 'lock' && <LockForm {...rest} />}
+      {current === 'trade' && rest.pool && <TradeForm {...rest} pool={rest.pool} />}
+      {current === 'redeem' && <ExitForm {...rest} />}
+      {current === 'claim' && <ClaimForm {...rest} />}
     </div>
   );
 }
+
+/* Where the money comes from */
 
 type Source = {
   id: string;
@@ -105,6 +142,191 @@ function sources(p: ActionProps): Source[] {
   return list;
 }
 
+/** Spending from a source: picker state, amount, Max, and the SY it wraps into. */
+export function useSpend(p: ActionProps) {
+  const options = sources(p);
+  const [sourceId, setSourceId] = useState(options[0].id);
+  const [picking, setPicking] = useState(false);
+  const [text, setText] = useState('');
+  const source = options.find((o) => o.id === sourceId) ?? options[0];
+  const isStrk = source.symbol === 'STRK';
+  const amount = parseUnits(text);
+  const max =
+    source.balance === null ? null : isStrk ? (source.balance > FEE_RESERVE ? source.balance - FEE_RESERVE : 0n) : source.balance;
+  // xSTRK wraps 1:1. STRK is staked first: this uses the rate, the vault quote is taken on submit.
+  const sy = amount === null ? 0n : isStrk ? (amount * ONE) / p.state.rate : amount;
+  const strkValue = amount === null ? 0n : isStrk ? amount : (amount * p.state.rate) / ONE;
+  const over = p.user !== null && amount !== null && source.balance !== null && amount > source.balance;
+
+  const box = (label: string) => (
+    <AmountBox
+      label={label}
+      text={text}
+      setText={setText}
+      side={
+        p.user
+          ? [
+              source.balance === null ? `${source.where} hidden` : `${source.where} ${formatUnits(source.balance, 2)}`,
+              source.balance === null && p.mode === 'private' ? (
+                <button key="show" type="button" className="text-button" disabled={p.readingPrivate} onClick={p.showPrivate}>
+                  Show
+                </button>
+              ) : null,
+              max !== null ? (
+                <button key="max" type="button" className="text-button" onClick={() => setText(toInputText(max))}>
+                  Max
+                </button>
+              ) : null,
+            ]
+          : []
+      }
+      token={
+        <button type="button" className="token-button" onClick={() => setPicking(true)} aria-label={`Pay with ${source.symbol} from ${source.where}. Change`}>
+          <TokenMark kind={isStrk ? 'strk' : 'xstrk'} size={24} />
+          {source.symbol}
+          <IconChevron size={16} />
+        </button>
+      }
+    />
+  );
+
+  const sheet = picking && (
+    <Sheet title="Pay with" onClose={() => setPicking(false)}>
+      <ul className="choices">
+        {options.map((o) => (
+          <li key={o.id}>
+            <button
+              type="button"
+              className={o.id === source.id ? 'choice on' : 'choice'}
+              onClick={() => {
+                setSourceId(o.id);
+                setPicking(false);
+              }}
+            >
+              <TokenMark kind={o.symbol === 'STRK' ? 'strk' : 'xstrk'} />
+              <span className="choice-name">
+                {o.symbol}
+                <span className="faint">{o.where}</span>
+              </span>
+              <span className="num">{o.balance === null ? 'Hidden' : formatUnits(o.balance, 2)}</span>
+            </button>
+          </li>
+        ))}
+      </ul>
+    </Sheet>
+  );
+
+  /** SY the deposit will mint, as quoted now. */
+  async function exactSy(): Promise<bigint> {
+    if (amount === null) return 0n;
+    return isStrk ? previewStrkDeposit(p.market, amount) : amount;
+  }
+
+  /** Public calls as-is; in private mode the shadow account runs them, funded first. */
+  function wrap(holder: string, calls: Call[]): Tx {
+    if (p.mode === 'public') return { kind: 'public', calls };
+    return { kind: 'private', actions: spendInShadow(holder, source.token, amount ?? 0n, calls, source.fromShadow) };
+  }
+
+  return { source, isStrk, amount, sy, strkValue, over, box, sheet, exactSy, wrap, clear: () => setText('') };
+}
+
+/* Lock */
+
+function LockForm(p: ActionProps) {
+  const { market, state, mode, pool } = p;
+  const spend = useSpend(p);
+  const live = pool !== null;
+  const at = now();
+
+  // With a pool: buy PT outright. Without: split into PT + YT and show a simulated rate.
+  const quote = useMemo(() => {
+    if (!pool || spend.sy === 0n) return null;
+    try {
+      return less(ptForSy(pool, state.index, now(), spend.sy), SLIPPAGE_BPS.buyPt);
+    } catch {
+      return null;
+    }
+  }, [pool, state.index, spend.sy]);
+
+  const pySplit = pyFromSy(spend.sy, state.index);
+  const due = live ? (quote ?? 0n) : simulatedDue(pySplit, market.expiry, state.feeRate);
+  const rate = live
+    ? quote
+      ? lockedApy(spend.strkValue, quote, market.expiry, at)
+      : null
+    : SIMULATED_APY;
+
+  let problem: string | null = null;
+  if (state.expired) problem = 'This market has matured. Locking is closed.';
+  else if (spend.amount !== null && spend.amount > 0n) {
+    if (spend.over) problem = `More than your ${spend.source.where.toLowerCase()} holds.`;
+    else if (spend.sy > state.capLeft) problem = `Over the deposit cap. ${formatUnits(state.capLeft, 2)} xSTRK left.`;
+    else if (live && quote === null) problem = 'Too large for the pool right now.';
+  }
+  const ready = p.canSign && !!p.holder && spend.amount !== null && spend.amount > 0n && problem === null;
+
+  async function submit() {
+    const holder = p.holder;
+    const user = p.user;
+    const amount = spend.amount;
+    if (!user || !holder || amount === null) return;
+    const ok = await p.run('Lock', async () => {
+      if (live && market.pool) {
+        const [fresh, freshState, sy] = await Promise.all([loadPoolState(market.pool), loadMarketState(market), spend.exactSy()]);
+        const ptOut = less(ptForSy(fresh, freshState.index, now(), sy), SLIPPAGE_BPS.buyPt);
+        return spend.wrap(holder, buyPtCalls(market, holder, spend.source.token, amount, ptOut));
+      }
+      if (spend.source.fromShadow) return { kind: 'private', actions: lockFromShadow(market, holder, amount) };
+      const shares = await spend.exactSy();
+      if (mode === 'private') return { kind: 'private', actions: lockFromPrivate(market, holder, spend.source.token, amount, shares) };
+      return { kind: 'public', calls: splitCalls(market, user, spend.source.token, amount, shares) };
+    });
+    if (ok) spend.clear();
+  }
+
+  return (
+    <>
+      {spend.box('You lock')}
+      <Joint />
+      <div className="box quiet">
+        <div className="box-line">
+          <span>Due on {formatDate(market.expiry)}</span>
+          {!live && <span className="tag">Simulated</span>}
+        </div>
+        <div className="quote">
+          {formatRounded(due, 2)} <span className="unit">STRK</span>
+        </div>
+        <div className="box-line">
+          <span>{live ? `${formatRounded(due, 2)} PT, 1 STRK each at maturity` : `${formatRounded(pySplit, 2)} PT and ${formatRounded(pySplit, 2)} YT`}</span>
+        </div>
+      </div>
+      <dl className="facts">
+        <Fact term="Fixed rate">{rate === null ? 'Enter an amount' : `${formatRate(rate)} a year`}</Fact>
+        {pool ? (
+          <Fact term="Pool rate, before fees and size">{formatRate(impliedApy(pool))} a year</Fact>
+        ) : (
+          <Fact term="Fee on yield">{formatPercent(state.feeRate)}</Fact>
+        )}
+      </dl>
+      {problem && <p className="problem">{problem}</p>}
+      <Primary p={p} label="Lock this rate" disabled={!ready} onClick={() => void submit()} />
+      {!live && p.offers.length > 0 && (
+        <button type="button" className="text-button offer-hint" onClick={p.showOffers}>
+          PT offers lock up to {formatRate(priceToApy(p.offers[0].price, market.expiry, at))} a year now
+        </button>
+      )}
+      <p className="fine">
+        {mode === 'private' && 'Paid from your private balance. Your shadow account holds the PT. '}
+        {live
+          ? 'Hold the PT to maturity to get the full amount, or sell it earlier at the pool price. Rates are in STRK, not dollars.'
+          : 'Simulated rate until the pool is set up. Until then, Lock splits your deposit: PT pays 1 STRK each at maturity and YT collects the xSTRK yield. Rates are in STRK, not dollars.'}
+      </p>
+      {spend.sheet}
+    </>
+  );
+}
+
 /** STRK due at maturity if xSTRK keeps yielding the simulated rate: PT plus YT's yield after the fee. */
 function simulatedDue(py: bigint, expiry: number, feeRate: bigint): bigint {
   const years = Math.max(0, expiry - Date.now() / 1000) / (365 * 86400);
@@ -112,137 +334,208 @@ function simulatedDue(py: bigint, expiry: number, feeRate: bigint): bigint {
   return py + (((py * growth) / ONE) * (ONE - feeRate)) / ONE;
 }
 
-function LockForm(p: ActionProps) {
-  const { market, state, mode } = p;
-  const options = sources(p);
-  const [sourceId, setSourceId] = useState(options[0].id);
-  const [picking, setPicking] = useState(false);
-  const [text, setText] = useState('');
+/* Trade YT */
 
-  const source = options.find((o) => o.id === sourceId) ?? options[0];
-  const isStrk = source.symbol === 'STRK';
-  const amount = parseUnits(text);
-  const max = source.balance === null ? null : isStrk ? (source.balance > FEE_RESERVE ? source.balance - FEE_RESERVE : 0n) : source.balance;
+function TradeForm(p: ActionProps & { pool: PoolState }) {
+  const [side, setSide] = useState<'buy' | 'sell'>('buy');
+  return (
+    <>
+      <div className="subtabs" role="group" aria-label="Buy or sell YT">
+        {(['buy', 'sell'] as const).map((s) => (
+          <button key={s} type="button" aria-pressed={side === s} className={side === s ? 'subtab on' : 'subtab'} onClick={() => setSide(s)}>
+            {s === 'buy' ? 'Buy YT' : 'Sell YT'}
+          </button>
+        ))}
+      </div>
+      {side === 'buy' ? <BuyYt {...p} /> : <SellYt {...p} />}
+    </>
+  );
+}
 
-  // xSTRK wraps 1:1. STRK is staked first: this estimate uses the rate, the exact quote is taken on submit.
-  const sy = amount === null ? 0n : isStrk ? (amount * ONE) / state.rate : amount;
-  const py = pyFromSy(sy, state.index);
-  const due = simulatedDue(py, market.expiry, state.feeRate);
+function BuyYt(p: ActionProps & { pool: PoolState }) {
+  const { market, state, pool } = p;
+  const spend = useSpend(p);
+  const quote = useMemo(() => {
+    if (spend.sy === 0n) return null;
+    try {
+      return less(ytForSy(pool, state.index, now(), spend.sy), SLIPPAGE_BPS.buyYt);
+    } catch {
+      return null;
+    }
+  }, [pool, state.index, spend.sy]);
+  const apy = impliedApy(pool);
 
   let problem: string | null = null;
-  if (state.expired) problem = 'This market has matured. Locking is closed.';
-  else if (amount !== null && amount > 0n) {
-    if (p.user && source.balance !== null && amount > source.balance) problem = `More than your ${source.where.toLowerCase()} holds.`;
-    else if (sy > state.capLeft) problem = `Over the deposit cap. ${formatUnits(state.capLeft, 2)} xSTRK left.`;
-  }
-  const ready = p.canSign && !!p.holder && amount !== null && amount > 0n && problem === null;
+  if (state.expired) problem = 'This market has matured.';
+  else if (spend.over) problem = `More than your ${spend.source.where.toLowerCase()} holds.`;
+  else if (spend.amount !== null && spend.amount > 0n && quote === null) problem = 'Too large for the pool right now.';
+  const ready = p.canSign && !!p.holder && !!quote && problem === null;
 
   async function submit() {
     const holder = p.holder;
-    if (!p.user || !holder || amount === null) return;
+    const amount = spend.amount;
+    if (!holder || amount === null || !market.pool) return;
+    const pool = market.pool;
+    const ok = await p.run('Buy YT', async () => {
+      const [fresh, freshState, sy] = await Promise.all([loadPoolState(pool), loadMarketState(market), spend.exactSy()]);
+      const ytOut = less(ytForSy(fresh, freshState.index, now(), sy), SLIPPAGE_BPS.buyYt);
+      return spend.wrap(holder, buyYtCalls(market, holder, spend.source.token, amount, ytOut));
+    });
+    if (ok) spend.clear();
+  }
+
+  return (
+    <>
+      {spend.box('You pay')}
+      <Joint />
+      <div className="box quiet">
+        <div className="box-line">
+          <span>You get</span>
+        </div>
+        <div className="quote">
+          {formatRounded(quote ?? 0n, 2)} <span className="unit">YT</span>
+        </div>
+        <div className="box-line">
+          <span>The xSTRK yield on {formatRounded(quote ?? 0n, 2)} STRK until {formatDate(market.expiry)}</span>
+        </div>
+      </div>
+      <dl className="facts">
+        <Fact term="Break-even yield">{formatRate(apy)} a year</Fact>
+      </dl>
+      {problem && <p className="problem">{problem}</p>}
+      <Primary p={p} label="Buy YT" disabled={!ready} onClick={() => void submit()} />
+      <p className="fine">
+        YT gains if xSTRK yields more than {formatRate(apy)} a year until maturity, and loses if it yields less. Unused
+        funds come back as xSTRK.
+      </p>
+      {spend.sheet}
+    </>
+  );
+}
+
+function SellYt(p: ActionProps & { pool: PoolState }) {
+  const { market, state, pool, mode } = p;
+  const [text, setText] = useState('');
+  const [keep, setKeep] = useState(false);
+  const amount = parseUnits(text);
+  const yt = p.held?.yt ?? 0n;
+  const out = useMemo(() => {
+    if (amount === null || amount === 0n) return 0n;
+    try {
+      return quoteSellYt(pool, state.index, now(), amount);
+    } catch {
+      return null;
+    }
+  }, [pool, state.index, amount]);
+
+  let problem: string | null = null;
+  if (state.expired) problem = 'This market has matured.';
+  else if (p.user && amount !== null && amount > yt) problem = 'More YT than you hold.';
+  else if (out === null) problem = 'Too large for the pool right now.';
+  const ready = p.canSign && !!p.holder && amount !== null && amount > 0n && !!out && problem === null;
+
+  async function submit() {
+    const holder = p.holder;
     const user = p.user;
-    const ok = await p.run('Lock', async () => {
-      if (source.fromShadow) return { kind: 'private', actions: lockFromShadow(market, holder, amount) };
-      const shares = isStrk ? await previewStrkDeposit(market, amount) : amount;
-      if (mode === 'private') return { kind: 'private', actions: lockFromPrivate(market, holder, source.token, amount, shares) };
-      return { kind: 'public', calls: splitCalls(market, user, source.token, amount, shares) };
+    if (!holder || !user || amount === null || !market.pool) return;
+    const poolAddress = market.pool;
+    const ok = await p.run('Sell YT', async () => {
+      const [fresh, freshState] = await Promise.all([loadPoolState(poolAddress), loadMarketState(market)]);
+      const minOut = less(quoteSellYt(fresh, freshState.index, now(), amount), SLIPPAGE_BPS.sell);
+      const calls = sellYtCalls(market, holder, amount, minOut);
+      return mode === 'private' ? { kind: 'private', actions: runInShadow(market, user, calls, keep) } : { kind: 'public', calls };
     });
     if (ok) setText('');
   }
 
   return (
     <>
-      <div className="box">
-        <div className="box-line">
-          <span>You lock</span>
-          <span className="faint">
-            {p.user && (source.balance === null ? `${source.where} hidden` : `${source.where} ${formatUnits(source.balance, 2)}`)}
-            {p.user && source.balance === null && mode === 'private' && (
-              <button type="button" className="text-button" disabled={p.readingPrivate} onClick={p.showPrivate}>
-                Show
-              </button>
-            )}
-            {p.user && max !== null && (
-              <button type="button" className="text-button" onClick={() => setText(toInputText(max))}>
-                Max
-              </button>
-            )}
-          </span>
-        </div>
-        <div className="box-entry">
-          <AmountInput label="Amount to lock" value={text} onChange={setText} />
-          <button
-            type="button"
-            className="token-button"
-            onClick={() => setPicking(true)}
-            aria-label={`Lock ${source.symbol} from ${source.where}. Change`}
-          >
-            <TokenMark kind={isStrk ? 'strk' : 'xstrk'} size={24} />
-            {source.symbol}
-            <IconChevron size={16} />
-          </button>
-        </div>
-      </div>
-
-      <div className="joint" aria-hidden="true">
-        <IconArrowDown size={16} />
-      </div>
-
-      <div className="box quiet">
-        <div className="box-line">
-          <span>Due on {formatDate(market.expiry)}</span>
-          <span className="tag">Simulated</span>
-        </div>
-        <div className="quote">
-          {formatRounded(due, 2)} <span className="unit">STRK</span>
-        </div>
-        <div className="box-line">
-          <span>
-            {formatRounded(py, 2)} PT and {formatRounded(py, 2)} YT
-          </span>
-        </div>
-      </div>
-
-      <dl className="facts">
-        <Fact term="Fixed rate">{formatRate(SIMULATED_APY)} a year</Fact>
-        <Fact term="Fee on yield">{formatPercent(state.feeRate)}</Fact>
-      </dl>
-
+      <AmountBox
+        label="You sell"
+        text={text}
+        setText={setText}
+        side={p.user ? [`Held ${formatUnits(yt, 2)}`, <MaxButton key="max" onClick={() => setText(toInputText(yt))} />] : []}
+        token={<StaticToken kind="yt" label="YT" />}
+      />
+      <Joint />
+      <QuoteBox label="You get" amount={out ?? 0n} unit="xSTRK" note={`Worth ${formatRounded(((out ?? 0n) * state.rate) / ONE, 2)} STRK today`} />
+      {mode === 'private' && <KeepChoice keep={keep} setKeep={setKeep} />}
       {problem && <p className="problem">{problem}</p>}
-      <Primary p={p} label="Lock this rate" disabled={!ready} onClick={() => void submit()} />
-      <p className="fine">
-        {mode === 'private'
-          ? 'Funds go from your private balance to your shadow account, which holds the PT and YT. '
-          : ''}
-        The rate is simulated until the PT pool opens. Until then, Lock splits your deposit: PT pays 1 STRK each
-        at maturity and YT collects the xSTRK yield.
-      </p>
+      <Primary p={p} label="Sell YT" disabled={!ready} onClick={() => void submit()} />
+    </>
+  );
+}
 
-      {picking && (
-        <Sheet title="Lock from" onClose={() => setPicking(false)}>
-          <ul className="choices">
-            {options.map((o) => (
-              <li key={o.id}>
-                <button
-                  type="button"
-                  className={o.id === source.id ? 'choice on' : 'choice'}
-                  onClick={() => {
-                    setSourceId(o.id);
-                    setPicking(false);
-                  }}
-                >
-                  <TokenMark kind={o.symbol === 'STRK' ? 'strk' : 'xstrk'} />
-                  <span className="choice-name">
-                    {o.symbol}
-                    <span className="faint">{o.where}</span>
-                  </span>
-                  <span className="num">{o.balance === null ? 'Hidden' : formatUnits(o.balance, 2)}</span>
-                </button>
-              </li>
-            ))}
-          </ul>
-        </Sheet>
-      )}
+/* Exit: sell PT to the pool, or redeem */
+
+function ExitForm(p: ActionProps) {
+  const canSell = p.pool !== null && !p.state.expired;
+  const [way, setWay] = useState<'sell' | 'redeem'>('sell');
+  if (!canSell) return <RedeemForm {...p} />;
+  return (
+    <>
+      <div className="subtabs" role="group" aria-label="How to exit">
+        <button type="button" aria-pressed={way === 'sell'} className={way === 'sell' ? 'subtab on' : 'subtab'} onClick={() => setWay('sell')}>
+          Sell PT
+        </button>
+        <button type="button" aria-pressed={way === 'redeem'} className={way === 'redeem' ? 'subtab on' : 'subtab'} onClick={() => setWay('redeem')}>
+          Redeem PT + YT
+        </button>
+      </div>
+      {way === 'sell' && p.pool ? <SellPt {...p} pool={p.pool} /> : <RedeemForm {...p} />}
+    </>
+  );
+}
+
+function SellPt(p: ActionProps & { pool: PoolState }) {
+  const { market, state, pool, mode } = p;
+  const [text, setText] = useState('');
+  const [keep, setKeep] = useState(false);
+  const amount = parseUnits(text);
+  const pt = p.held?.pt ?? 0n;
+  const out = useMemo(() => {
+    if (amount === null || amount === 0n) return 0n;
+    try {
+      return quoteSellPt(pool, state.index, now(), amount);
+    } catch {
+      return null;
+    }
+  }, [pool, state.index, amount]);
+
+  let problem: string | null = null;
+  if (p.user && amount !== null && amount > pt) problem = 'More PT than you hold.';
+  else if (out === null) problem = 'Too large for the pool right now.';
+  const ready = p.canSign && !!p.holder && amount !== null && amount > 0n && !!out && problem === null;
+
+  async function submit() {
+    const holder = p.holder;
+    const user = p.user;
+    if (!holder || !user || amount === null || !market.pool) return;
+    const poolAddress = market.pool;
+    const ok = await p.run('Sell PT', async () => {
+      const [fresh, freshState] = await Promise.all([loadPoolState(poolAddress), loadMarketState(market)]);
+      const minOut = less(quoteSellPt(fresh, freshState.index, now(), amount), SLIPPAGE_BPS.sell);
+      const calls = sellPtCalls(market, holder, amount, minOut);
+      return mode === 'private' ? { kind: 'private', actions: runInShadow(market, user, calls, keep) } : { kind: 'public', calls };
+    });
+    if (ok) setText('');
+  }
+
+  return (
+    <>
+      <AmountBox
+        label="You sell"
+        text={text}
+        setText={setText}
+        side={p.user ? [`Held ${formatUnits(pt, 2)}`, <MaxButton key="max" onClick={() => setText(toInputText(pt))} />] : []}
+        token={<StaticToken kind="pt" label="PT" />}
+      />
+      <Joint />
+      <QuoteBox label="You get" amount={out ?? 0n} unit="xSTRK" note={`Worth ${formatRounded(((out ?? 0n) * state.rate) / ONE, 2)} STRK today`} />
+      {mode === 'private' && <KeepChoice keep={keep} setKeep={setKeep} />}
+      {problem && <p className="problem">{problem}</p>}
+      <Primary p={p} label="Sell PT" disabled={!ready} onClick={() => void submit()} />
+      <p className="fine">Selling before maturity gives up the fixed rate for the time left.</p>
     </>
   );
 }
@@ -266,65 +559,33 @@ function RedeemForm(p: ActionProps) {
 
   async function submit() {
     const holder = p.holder;
-    if (!p.user || !holder || amount === null) return;
     const user = p.user;
+    if (!user || !holder || amount === null) return;
     const ok = await p.run('Redeem', async () => {
       // Quote at the latest index, so the unwrap matches what redeem_py pays.
       const latest = await loadMarketState(market);
       const calls = redeemCalls(market, holder, amount, syFromPy(amount, latest.index));
-      return mode === 'private'
-        ? { kind: 'private', actions: runInShadow(market, user, calls, keep) }
-        : { kind: 'public', calls };
+      return mode === 'private' ? { kind: 'private', actions: runInShadow(market, user, calls, keep) } : { kind: 'public', calls };
     });
     if (ok) setText('');
   }
 
   return (
     <>
-      <div className="box">
-        <div className="box-line">
-          <span>{state.expired ? 'You redeem PT' : 'You redeem PT and YT'}</span>
-          <span className="faint">
-            Available {formatUnits(max, 2)}
-            {p.user && (
-              <button type="button" className="text-button" onClick={() => setText(toInputText(max))}>
-                Max
-              </button>
-            )}
-          </span>
-        </div>
-        <div className="box-entry">
-          <AmountInput label="Amount to redeem" value={text} onChange={setText} />
-          <span className="token-static">
-            {state.expired ? <TokenMark kind="pt" size={24} /> : <PairMark size={24} />}
-            {state.expired ? 'PT' : 'PT + YT'}
-          </span>
-        </div>
-      </div>
-
-      <div className="joint" aria-hidden="true">
-        <IconArrowDown size={16} />
-      </div>
-
-      <div className="box quiet">
-        <div className="box-line">
-          <span>You get</span>
-        </div>
-        <div className="quote">
-          {formatRounded(out, 4)} <span className="unit">xSTRK</span>
-        </div>
-        <div className="box-line">
-          <span>Worth {formatRounded((out * state.rate) / ONE, 2)} STRK today</span>
-        </div>
-      </div>
-
+      <AmountBox
+        label={state.expired ? 'You redeem PT' : 'You redeem PT and YT'}
+        text={text}
+        setText={setText}
+        side={p.user ? [`Available ${formatUnits(max, 2)}`, <MaxButton key="max" onClick={() => setText(toInputText(max))} />] : []}
+        token={state.expired ? <StaticToken kind="pt" label="PT" /> : <StaticToken pair label="PT + YT" />}
+      />
+      <Joint />
+      <QuoteBox label="You get" amount={out} unit="xSTRK" note={`Worth ${formatRounded((out * state.rate) / ONE, 2)} STRK today`} />
       {mode === 'private' && <KeepChoice keep={keep} setKeep={setKeep} />}
       {problem && <p className="problem">{problem}</p>}
       <Primary p={p} label="Redeem" disabled={!ready} onClick={() => void submit()} />
       <p className="fine">
-        {state.expired
-          ? 'After maturity, PT redeems on its own.'
-          : 'Before maturity, each PT redeems together with one YT.'}
+        {state.expired ? 'After maturity, PT redeems on its own.' : 'Before maturity, each PT redeems together with one YT.'}
       </p>
     </>
   );
@@ -338,39 +599,104 @@ function ClaimForm(p: ActionProps) {
 
   async function submit() {
     const holder = p.holder;
-    if (!p.user || !holder) return;
     const user = p.user;
+    if (!user || !holder) return;
     await p.run('Claim', async () => {
       const calls = claimCalls(market, holder, await readClaimable(market, holder));
-      return mode === 'private'
-        ? { kind: 'private', actions: runInShadow(market, user, calls, keep) }
-        : { kind: 'public', calls };
+      return mode === 'private' ? { kind: 'private', actions: runInShadow(market, user, calls, keep) } : { kind: 'public', calls };
     });
   }
 
   return (
     <>
-      <div className="box quiet">
-        <div className="box-line">
-          <span>Yield to claim</span>
-        </div>
-        <div className="quote">
-          {formatUnits(claimable, 4)} <span className="unit">xSTRK</span>
-        </div>
-        <div className="box-line">
-          <span>Worth {formatRounded((claimable * state.rate) / ONE, 4)} STRK today</span>
-        </div>
-      </div>
+      <QuoteBox
+        label="Yield to claim"
+        amount={claimable}
+        digits={4}
+        unit="xSTRK"
+        note={`Worth ${formatRounded((claimable * state.rate) / ONE, 4)} STRK today`}
+        first
+      />
       {mode === 'private' && <KeepChoice keep={keep} setKeep={setKeep} />}
       <Primary p={p} label="Claim yield" disabled={!ready} onClick={() => void submit()} />
-      <p className="fine">
-        YT earns while the xSTRK rate rises, until maturity. Shown after the {formatPercent(state.feeRate)} fee.
-      </p>
+      <p className="fine">YT earns while the xSTRK rate rises, until maturity. Shown after the {formatPercent(state.feeRate)} fee.</p>
     </>
   );
 }
 
-function KeepChoice(props: { keep: boolean; setKeep: (keep: boolean) => void }) {
+/* Pieces */
+
+export function AmountBox(props: {
+  label: string;
+  text: string;
+  setText: (text: string) => void;
+  side: ReactNode[];
+  token: ReactNode;
+}) {
+  return (
+    <div className="box">
+      <div className="box-line">
+        <span>{props.label}</span>
+        <span className="faint">{props.side}</span>
+      </div>
+      <div className="box-entry">
+        <input
+          className="amount"
+          aria-label={props.label}
+          inputMode="decimal"
+          autoComplete="off"
+          placeholder="0"
+          value={props.text}
+          onChange={(e: ChangeEvent<HTMLInputElement>) => props.setText(e.target.value)}
+        />
+        {props.token}
+      </div>
+    </div>
+  );
+}
+
+export function QuoteBox(props: { label: string; amount: bigint; unit: string; note: string; digits?: number; first?: boolean }) {
+  return (
+    <div className={props.first ? 'box quiet first' : 'box quiet'}>
+      <div className="box-line">
+        <span>{props.label}</span>
+      </div>
+      <div className="quote">
+        {formatRounded(props.amount, props.digits ?? 4)} <span className="unit">{props.unit}</span>
+      </div>
+      <div className="box-line">
+        <span>{props.note}</span>
+      </div>
+    </div>
+  );
+}
+
+export function StaticToken(props: { kind?: TokenKind; pair?: boolean; label: string }) {
+  return (
+    <span className="token-static">
+      {props.pair ? <PairMark size={24} /> : <TokenMark kind={props.kind ?? 'pt'} size={24} />}
+      {props.label}
+    </span>
+  );
+}
+
+export function MaxButton({ onClick }: { onClick: () => void }) {
+  return (
+    <button type="button" className="text-button" onClick={onClick}>
+      Max
+    </button>
+  );
+}
+
+export function Joint() {
+  return (
+    <div className="joint" aria-hidden="true">
+      <IconArrowDown size={16} />
+    </div>
+  );
+}
+
+export function KeepChoice(props: { keep: boolean; setKeep: (keep: boolean) => void }) {
   return (
     <label className="check">
       <input type="checkbox" checked={props.keep} onChange={(e: ChangeEvent<HTMLInputElement>) => props.setKeep(e.target.checked)} />
@@ -382,21 +708,7 @@ function KeepChoice(props: { keep: boolean; setKeep: (keep: boolean) => void }) 
   );
 }
 
-function AmountInput(props: { label: string; value: string; onChange: (text: string) => void }) {
-  return (
-    <input
-      className="amount"
-      aria-label={props.label}
-      inputMode="decimal"
-      autoComplete="off"
-      placeholder="0"
-      value={props.value}
-      onChange={(e: ChangeEvent<HTMLInputElement>) => props.onChange(e.target.value)}
-    />
-  );
-}
-
-function Primary(props: { p: ActionProps; label: string; disabled: boolean; onClick: () => void }) {
+export function Primary(props: { p: ActionProps; label: string; disabled: boolean; onClick: () => void }) {
   if (!props.p.user) {
     return (
       <button type="button" className="primary" onClick={props.p.connect}>
