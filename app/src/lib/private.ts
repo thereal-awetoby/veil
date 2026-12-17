@@ -54,6 +54,22 @@ function inShadow(calls: Call[], collect: STRK20_COLLECT_POLICY): STRK20_ACTION 
   return { type: 'shadow_account_invoke', dapp_name: DAPP_NAME, nonce: NONCE, calls, collect_policy: collect };
 }
 
+/**
+ * Runs `calls` in the shadow account, first funding it with `amount` of `token` from the private
+ * balance unless the funds are already there. Outputs stay in the shadow account.
+ */
+export function spendInShadow(
+  shadow: string,
+  token: string,
+  amount: bigint,
+  calls: Call[],
+  fromShadow: boolean,
+): STRK20_ACTION[] {
+  const invoke = inShadow(calls, NOTHING_TO_COLLECT);
+  if (fromShadow) return [invoke];
+  return [{ type: 'withdraw', token, amount: hex(amount), recipient: shadow }, invoke];
+}
+
 /** Private balance -> shadow account -> SY -> PT + YT, all held by the shadow account. */
 export function lockFromPrivate(
   m: Market,

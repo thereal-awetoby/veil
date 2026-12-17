@@ -1,9 +1,10 @@
 import { useState, type ReactNode } from 'react';
 import type { ActionTab, Mode, PrivateBalances, Run } from './Actions';
 import { EXPLORER_URL } from './config';
+import type { PoolState } from './lib/amm';
 import { syFromPy, unwrapCalls, type Balances, type Market, type MarketState } from './lib/chain';
 import { moveToPrivate, runInShadow } from './lib/private';
-import { ONE, daysUntil, formatDate, formatUnits } from './lib/units';
+import { ONE, daysUntil, formatDate, formatPercent, formatUnits } from './lib/units';
 import { IconChevron, IconOut, PairMark, TokenMark, type TokenKind } from './ui';
 
 export type Activity = {
@@ -18,6 +19,7 @@ type Props = {
   mode: Mode;
   market: Market;
   state: MarketState;
+  pool: PoolState | null;
   user: string | null;
   holder: string | null;
   held: Balances | null;
@@ -187,6 +189,9 @@ function Holdings(p: Props) {
           </button>
         )}
       </TokenRow>
+      {held.lp > 0n && p.pool && (
+        <TokenRow kind="lp" name="Pool LP" amount={held.lp} note={`${formatPercent((held.lp * ONE) / p.pool.totalLp)} of the pool`} />
+      )}
       {held.sy > 0n && (
         <TokenRow kind="sy" name="SY" amount={held.sy} worth={(held.sy * state.rate) / ONE}>
           <button type="button" className="pill" disabled={busy} onClick={unwrap}>
@@ -225,6 +230,7 @@ function TokenRow(props: {
   name: string;
   amount: bigint | null;
   worth?: bigint;
+  note?: string;
   children?: ReactNode;
 }) {
   return (
@@ -235,6 +241,7 @@ function TokenRow(props: {
         {props.worth !== undefined && props.amount !== null && props.amount > 0n && (
           <span className="faint">{formatUnits(props.worth, 2)} STRK</span>
         )}
+        {props.note && <span className="faint">{props.note}</span>}
       </div>
       <div className="token-side">
         <span className="num">{props.amount === null ? 'Hidden' : formatUnits(props.amount, 4)}</span>

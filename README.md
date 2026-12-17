@@ -1,1 +1,100 @@
-# veil
+# Veil
+
+Veil gives a fixed STRK rate on Endur's xSTRK, on Starknet. You can use it from your public wallet, or from a shadow account that is not linked to it on-chain.
+
+Testnet only. The contracts are not audited.
+
+## How it works
+
+- **SY** wraps xSTRK 1:1, or stakes STRK into xSTRK first. It redeems to xSTRK only, since Endur pays out STRK through a withdrawal queue.
+- **PT and YT.** One SY splits into PT and YT, one of each per STRK of value. At maturity each PT redeems for 1 STRK worth of xSTRK. Until then, YT collects the xSTRK staking yield, minus a fee on the yield. Before maturity, one PT plus one YT redeem together.
+- **Pool.** PT trades against SY on Pendle V2's curve, which sets the fixed rate. Buying PT below 1 STRK locks that rate until maturity. Liquidity providers earn swap fees, and part of each fee goes to the treasury.
+- **Router.** Users pay in STRK or xSTRK and get PT, YT, LP or xSTRK back. SY never stays in their wallet. Buying and selling YT are flash swaps through the pool.
+- **Offer board.** PT holders list PT at a fixed STRK price and buyers take it, in part or in full. This gives a fixed rate when the pool is thin.
+- **Private mode.** A STRK20 shadow account does the same calls, funded from your private balance in the privacy pool. It holds the positions, and exits go back to your private balance. Nothing on-chain links the shadow account to your wallet, but its balances, calls, amounts and timing are public. It needs a wallet with Starknet Wallet API 0.10.4, such as Ready or Xverse.
+
+Rates are in STRK, not dollars.
+
+## Layout
+
+```
+contracts/   Cairo: SY, PT, YT, Market (pool), Router, OfferBoard, tests
+app/         Vite + React + TypeScript web app for phone and desktop
+```
+
+## Contracts
+
+Needs Scarb and Starknet Foundry (see `contracts/Scarb.toml` for versions).
+
+```
+cd contracts
+scarb build
+snforge test
+```
+
+### Deploy on Sepolia
+
+Run these in order. `<YOU>` is your account address. Each `deploy` prints the contract address that a later step needs.
+
+```
+sncast --account dev declare --network sepolia --contract-name PT
+sncast --account dev declare --network sepolia --contract-name SY
+sncast --account dev declare --network sepolia --contract-name YT
+sncast --account dev declare --network sepolia --contract-name Market
+sncast --account dev declare --network sepolia --contract-name Router
+sncast --account dev declare --network sepolia --contract-name OfferBoard
+
+# SY over Sepolia xSTRK, cap 100,000
+sncast --account dev deploy --network sepolia --class-hash <SY_CLASS> --arguments '"SY xSTRK", "SY-xSTRK", 0x042de5b868da876768213c48019b8d46cd484e66013ae3275f8a4b97b31fc7eb, <YOU>, 100000000000000000000000'
+
+# YT, which deploys its PT. Maturity 30 Jun 2027, 5% fee on yield.
+sncast --account dev deploy --network sepolia --class-hash <YT_CLASS> --arguments '"YT xSTRK 30JUN2027", "YT-xSTRK-30JUN2027", "PT xSTRK 30JUN2027", "PT-xSTRK-30JUN2027", <PT_CLASS>, <SY_ADDRESS>, 1814313600, <YOU>, 50000000000000000, <YOU>'
+
+# Pool: scalar root 40, initial anchor 1.034, fee 0.2% a year, half of fees to the treasury
+sncast --account dev deploy --network sepolia --class-hash <MARKET_CLASS> --arguments '"Veil LP xSTRK 30JUN2027", "VLP-xSTRK-30JUN2027", <PT_ADDRESS>, 40000000000000000000, 1034000000000000000, 2000000000000000, 50, <YOU>, <YOU>'
+
+sncast --account dev deploy --network sepolia --class-hash <ROUTER_CLASS> --arguments '<MARKET_ADDRESS>'
+sncast --account dev deploy --network sepolia --class-hash <OFFER_BOARD_CLASS> --arguments '<PT_ADDRESS>'
+```
+
+Read the PT address from the YT contract: `sncast call --network sepolia --contract-address <YT_ADDRESS> --function pt`.
+
+### Seed the pool
+
+The first deposit sets the starting rate. To get the rate the anchor implies (about 6.5% a year if you seed in mid-December 2026), split half your SY into PT so the pool starts 50/50:
+
+```
+sncast --account dev invoke --network sepolia --contract-address <STRK> --function approve --arguments '<SY_ADDRESS>, 200000000000000000000'
+sncast --account dev invoke --network sepolia --contract-address <SY_ADDRESS> --function deposit --arguments '<YOU>, <STRK>, 200000000000000000000, 0'
+sncast --account dev invoke --network sepolia --contract-address <SY_ADDRESS> --function approve --arguments '<YT_ADDRESS>, <HALF_OF_YOUR_SY>'
+sncast --account dev invoke --network sepolia --contract-address <YT_ADDRESS> --function mint_py --arguments '<YOU>, <YOU>, <HALF_OF_YOUR_SY>'
+sncast --account dev invoke --network sepolia --contract-address <SY_ADDRESS> --function approve --arguments '<MARKET_ADDRESS>, <OTHER_HALF_OF_SY>'
+sncast --account dev invoke --network sepolia --contract-address <PT_ADDRESS> --function approve --arguments '<MARKET_ADDRESS>, <PT_MINTED>'
+sncast --account dev invoke --network sepolia --contract-address <MARKET_ADDRESS> --function add_liquidity --arguments '<YOU>, <OTHER_HALF_OF_SY>, <PT_MINTED>, 0'
+```
+
+STRK on Starknet is `0x04718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938d`.
+
+## App
+
+```
+cd app
+npm install
+npm run dev
+```
+
+Set the deployed addresses in `app/src/config.ts`:
+
+- `YT_ADDRESS`: required. SY, PT, xSTRK and STRK are read from it.
+- `MARKET_ADDRESS` and `ROUTER_ADDRESS`: turn on the pool. Leave them empty to show a simulated rate, with Lock splitting deposits into PT and YT.
+- `BOARD_ADDRESS`: turns on PT offers.
+
+`DAPP_NAME` picks each user's shadow account. Do not change it once people use private mode.
+
+The app uses a public Sepolia RPC. To use your own, set `VITE_STARKNET_RPC_URL`. The xSTRK rate chart needs a node that answers calls at old blocks.
+
+`npm run build` type-checks and writes the site to `app/dist`.
+
+## Licence
+
+`contracts/src/market_math.cairo`, `market.cairo` and `router.cairo` follow Pendle V2's market design and are GPL-3.0-or-later.

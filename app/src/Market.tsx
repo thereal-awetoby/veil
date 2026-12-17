@@ -1,9 +1,43 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
-import { Fact } from './Actions';
-import { EXPLORER_URL, SIMULATED_APY } from './config';
-import { loadRateHistory, type Market as MarketInfo, type MarketState, type RatePoint } from './lib/chain';
-import { daysUntil, formatDate, formatPercent, formatRate, formatUnits, shortAddress, toFloat } from './lib/units';
-import { IconOut } from './ui';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
+import {
+  AmountBox,
+  Fact,
+  Joint,
+  KeepChoice,
+  MaxButton,
+  Primary,
+  QuoteBox,
+  StaticToken,
+  useSpend,
+  type ActionProps,
+} from './Actions';
+import { EXPLORER_URL, SIMULATED_APY, SLIPPAGE_BPS } from './config';
+import { impliedApy, less, ptPrice, quoteAddLiquidity, quoteRemoveLiquidity, type PoolState } from './lib/amm';
+import {
+  addLiquidityCalls,
+  loadMarketState,
+  loadPoolState,
+  loadRateHistory,
+  removeLiquidityCalls,
+  type RatePoint,
+} from './lib/chain';
+import { boardEnabled } from './lib/board';
+import { runInShadow } from './lib/private';
+import { Offers } from './Offers';
+import {
+  ONE,
+  daysUntil,
+  formatDate,
+  formatPercent,
+  formatRate,
+  formatRounded,
+  formatUnits,
+  parseUnits,
+  shortAddress,
+  toFloat,
+  toInputText,
+} from './lib/units';
+import { IconOut, Sheet } from './ui';
 
 const RANGES = [
   { days: 7, label: '1W', name: '1 week' },
@@ -14,8 +48,10 @@ const RANGES = [
 
 type Loaded = RatePoint[] | 'failed';
 
-export function Market({ market, state }: { market: MarketInfo; state: MarketState }) {
+export function Market(p: ActionProps) {
+  const { market, state, pool } = p;
   const [days, setDays] = useState<number>(30);
+  const [sheet, setSheet] = useState<'add' | 'remove' | null>(null);
   const [cache, setCache] = useState<Record<number, Loaded>>({});
   const [shown, setShown] = useState<number | null>(null);
   const [asTable, setAsTable] = useState(false);
@@ -48,67 +84,179 @@ export function Market({ market, state }: { market: MarketInfo; state: MarketSta
   const period = points && span < range.days * 86400 * 0.9 ? `since ${shortDate(points[0].time)}` : `over ${range.name}`;
 
   return (
-    <section className="market" aria-label="Market">
-      <div className="market-head">
-        <h2 className="list-title">xSTRK rate</h2>
-        <div className="hero-figure">
-          {formatUnits(state.rate, 4)} <span className="unit">STRK per xSTRK</span>
+    <>
+      <section className="market" aria-label="Market">
+        <div className="market-head">
+          <h2 className="list-title">xSTRK rate</h2>
+          <div className="hero-figure">
+            {formatUnits(state.rate, 4)} <span className="unit">STRK per xSTRK</span>
+          </div>
+          <p className="faint">
+            {change
+              ? `${change.total >= 0 ? 'Up' : 'Down'} ${formatRate(Math.abs(change.total))} ${period}, ${formatRate(change.yearly)} a year at that pace.`
+              : loaded === 'failed'
+                ? 'Rate history is not available from this network node right now.'
+                : 'Reading the rate history…'}
+          </p>
         </div>
-        <p className="faint">
-          {change
-            ? `${change.total >= 0 ? 'Up' : 'Down'} ${formatRate(Math.abs(change.total))} ${period}, ${formatRate(change.yearly)} a year at that pace.`
-            : loaded === 'failed'
-              ? 'Rate history is not available from this network node right now.'
-              : 'Reading the rate history…'}
-        </p>
-      </div>
 
-      <div className="range-row">
-        <div className="segments small" role="group" aria-label="Time range">
-          {RANGES.map((r) => (
-            <button
-              key={r.days}
-              type="button"
-              aria-label={r.name}
-              aria-pressed={r.days === days}
-              className={r.days === days ? 'segment on' : 'segment'}
-              onClick={() => setDays(r.days)}
-            >
-              {r.label}
+        <div className="range-row">
+          <div className="segments small" role="group" aria-label="Time range">
+            {RANGES.map((r) => (
+              <button
+                key={r.days}
+                type="button"
+                aria-label={r.name}
+                aria-pressed={r.days === days}
+                className={r.days === days ? 'segment on' : 'segment'}
+                onClick={() => setDays(r.days)}
+              >
+                {r.label}
+              </button>
+            ))}
+          </div>
+          {points && (
+            <button type="button" className="text-button" onClick={() => setAsTable(!asTable)}>
+              {asTable ? 'Show chart' : 'Show values'}
             </button>
-          ))}
+          )}
         </div>
-        {points && (
-          <button type="button" className="text-button" onClick={() => setAsTable(!asTable)}>
-            {asTable ? 'Show chart' : 'Show values'}
-          </button>
+
+        {points &&
+          (asTable ? (
+            <RateTable points={points} />
+          ) : (
+            <RateChart points={points} high={state.rate < state.index ? state.index : null} stale={shown !== days} />
+          ))}
+
+        <dl className="facts wide">
+          <Fact term="Maturity">
+            {formatDate(market.expiry)}
+            {state.expired ? ', matured' : `, ${daysUntil(market.expiry)} days left`}
+          </Fact>
+          {pool ? (
+            <>
+              <Fact term="Fixed rate">{formatRate(impliedApy(pool))} a year</Fact>
+              <Fact term="PT price">{state.expired ? '1 STRK' : `${ptPrice(pool, Math.floor(Date.now() / 1000)).toFixed(4)} STRK`}</Fact>
+              <Fact term="In the pool">
+                {formatUnits(pool.totalPt, 0)} PT, {formatUnits((pool.totalSy * state.rate) / ONE, 0)} STRK in SY
+              </Fact>
+              {p.user && (
+                <Fact term="Your liquidity">
+                  {pool.totalLp > 0n ? formatPercent(((p.held?.lp ?? 0n) * ONE) / pool.totalLp) : '0%'} of the pool
+                </Fact>
+              )}
+            </>
+          ) : (
+            <Fact term="Fixed rate">{formatRate(SIMULATED_APY)} a year, simulated</Fact>
+          )}
+          <Fact term="Fee on yield">{formatPercent(state.feeRate)}</Fact>
+          <Fact term="Room under the deposit cap">{formatUnits(state.capLeft, 2)} xSTRK</Fact>
+          <Fact term="Contracts">
+            <span className="links">
+              <ContractLink name="SY" address={market.sy} />
+              <ContractLink name="PT" address={market.pt} />
+              <ContractLink name="YT" address={market.yt} />
+              {market.pool && <ContractLink name="Pool" address={market.pool} />}
+            </span>
+          </Fact>
+        </dl>
+
+        {pool && (
+          <div className="pool-actions">
+            <button type="button" className="pill" disabled={state.expired || pool.totalLp === 0n} onClick={() => setSheet('add')}>
+              Add liquidity
+            </button>
+            <button type="button" className="pill" disabled={(p.held?.lp ?? 0n) === 0n} onClick={() => setSheet('remove')}>
+              Withdraw liquidity
+            </button>
+          </div>
         )}
-      </div>
+        {pool && sheet === 'add' && (
+          <Sheet title="Add liquidity" onClose={() => setSheet(null)}>
+            <AddLiquidity {...p} pool={pool} done={() => setSheet(null)} />
+          </Sheet>
+        )}
+        {pool && sheet === 'remove' && (
+          <Sheet title="Withdraw liquidity" onClose={() => setSheet(null)}>
+            <RemoveLiquidity {...p} pool={pool} done={() => setSheet(null)} />
+          </Sheet>
+        )}
+      </section>
+      {boardEnabled() && <Offers {...p} defaultApy={pool ? impliedApy(pool) : SIMULATED_APY} />}
+    </>
+  );
+}
 
-      {points &&
-        (asTable ? (
-          <RateTable points={points} />
-        ) : (
-          <RateChart points={points} high={state.rate < state.index ? state.index : null} stale={shown !== days} />
-        ))}
+function AddLiquidity(p: ActionProps & { pool: PoolState; done: () => void }) {
+  const { market, state, pool } = p;
+  const spend = useSpend(p);
+  const quote = useMemo(() => quoteAddLiquidity(pool, state.index, spend.sy), [pool, state.index, spend.sy]);
+  const ready = p.canSign && !!p.holder && spend.amount !== null && spend.amount > 0n && !spend.over && quote.lp > 0n;
 
-      <dl className="facts wide">
-        <Fact term="Maturity">
-          {formatDate(market.expiry)}
-          {state.expired ? ', matured' : `, ${daysUntil(market.expiry)} days left`}
-        </Fact>
-        <Fact term="Fixed rate">{formatRate(SIMULATED_APY)} a year, simulated</Fact>
-        <Fact term="Fee on yield">{formatPercent(state.feeRate)}</Fact>
-        <Fact term="Room under the deposit cap">{formatUnits(state.capLeft, 2)} xSTRK</Fact>
-        <Fact term="Contracts">
-          <span className="links">
-            <ContractLink name="SY" address={market.sy} />
-            <ContractLink name="PT" address={market.pt} />
-            <ContractLink name="YT" address={market.yt} />
-          </span>
-        </Fact>
-      </dl>
-    </section>
+  async function submit() {
+    const holder = p.holder;
+    const amount = spend.amount;
+    if (!holder || amount === null || !market.pool) return;
+    const poolAddress = market.pool;
+    const ok = await p.run('Add liquidity', async () => {
+      const [fresh, freshState, sy] = await Promise.all([loadPoolState(poolAddress), loadMarketState(market), spend.exactSy()]);
+      const minLp = less(quoteAddLiquidity(fresh, freshState.index, sy).lp, SLIPPAGE_BPS.sell);
+      return spend.wrap(holder, addLiquidityCalls(market, holder, spend.source.token, amount, minLp));
+    });
+    if (ok) p.done();
+  }
+
+  return (
+    <>
+      {spend.box('You add')}
+      <Joint />
+      <QuoteBox label="You get" amount={quote.lp} unit="LP" note={`and ${formatRounded(quote.yt, 2)} YT from the split`} />
+      <Primary p={p} label="Add liquidity" disabled={!ready} onClick={() => void submit()} />
+      <p className="fine">Part of your deposit becomes PT to match the pool. You keep the YT that comes with it.</p>
+      {spend.sheet}
+    </>
+  );
+}
+
+function RemoveLiquidity(p: ActionProps & { pool: PoolState; done: () => void }) {
+  const { market, pool, mode } = p;
+  const [text, setText] = useState('');
+  const [keep, setKeep] = useState(false);
+  const amount = parseUnits(text);
+  const lp = p.held?.lp ?? 0n;
+  const out = quoteRemoveLiquidity(pool, amount ?? 0n);
+  const over = amount !== null && amount > lp;
+  const ready = p.canSign && !!p.holder && amount !== null && amount > 0n && !over;
+
+  async function submit() {
+    const holder = p.holder;
+    const user = p.user;
+    if (!holder || !user || amount === null || !market.pool) return;
+    const poolAddress = market.pool;
+    const ok = await p.run('Withdraw liquidity', async () => {
+      const fresh = quoteRemoveLiquidity(await loadPoolState(poolAddress), amount);
+      const calls = removeLiquidityCalls(market, holder, amount, less(fresh.sy, SLIPPAGE_BPS.sell), less(fresh.pt, SLIPPAGE_BPS.sell));
+      return mode === 'private' ? { kind: 'private', actions: runInShadow(market, user, calls, keep) } : { kind: 'public', calls };
+    });
+    if (ok) p.done();
+  }
+
+  return (
+    <>
+      <AmountBox
+        label="You withdraw"
+        text={text}
+        setText={setText}
+        side={[`Held ${formatUnits(lp, 2)}`, <MaxButton key="max" onClick={() => setText(toInputText(lp))} />]}
+        token={<StaticToken kind="lp" label="LP" />}
+      />
+      <Joint />
+      <QuoteBox label="You get" amount={out.sy} unit="xSTRK" note={`and ${formatRounded(out.pt, 2)} PT`} />
+      {mode === 'private' && <KeepChoice keep={keep} setKeep={setKeep} />}
+      {over && <p className="problem">More LP than you hold.</p>}
+      <Primary p={p} label="Withdraw liquidity" disabled={!ready} onClick={() => void submit()} />
+    </>
   );
 }
 

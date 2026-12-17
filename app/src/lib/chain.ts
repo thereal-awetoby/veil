@@ -1,5 +1,6 @@
 import { RpcProvider, type Call } from 'starknet';
-import { RPC_URL, YT_ADDRESS } from '../config';
+import { MARKET_ADDRESS, ROUTER_ADDRESS, RPC_URL, YT_ADDRESS } from '../config';
+import type { PoolState } from './amm';
 import { ONE } from './units';
 
 export const provider = new RpcProvider({ nodeUrl: RPC_URL });
@@ -36,6 +37,9 @@ export type Market = {
   strk: string;
   /** Unix seconds. */
   expiry: number;
+  /** PT/SY pool and its router, once deployed. Null until then: Lock falls back to a split. */
+  pool: string | null;
+  router: string | null;
 };
 
 export async function loadMarket(): Promise<Market> {
@@ -50,6 +54,23 @@ export async function loadMarket(): Promise<Market> {
     xstrk: readAddress(xstrk),
     strk: readAddress(strk),
     expiry: Number(BigInt(expiry[0])),
+    pool: MARKET_ADDRESS && ROUTER_ADDRESS ? MARKET_ADDRESS : null,
+    router: MARKET_ADDRESS && ROUTER_ADDRESS ? ROUTER_ADDRESS : null,
+  };
+}
+
+/** The pool's state, as Market.read_state returns it: seven u256 then the expiry. */
+export async function loadPoolState(pool: string): Promise<PoolState> {
+  const r = await read(pool, 'read_state');
+  return {
+    totalPt: readU256(r, 0),
+    totalSy: readU256(r, 2),
+    totalLp: readU256(r, 4),
+    lastLnImpliedRate: readU256(r, 6),
+    scalarRoot: readU256(r, 8),
+    lnFeeRateRoot: readU256(r, 10),
+    reserveFeePercent: readU256(r, 12),
+    expiry: Number(BigInt(r[14])),
   };
 }
 
@@ -95,19 +116,22 @@ export type Balances = {
   yt: bigint;
   /** YT yield the user would receive now, in SY (= xSTRK), after the fee. */
   claimable: bigint;
+  /** Pool LP tokens. */
+  lp: bigint;
 };
 
 export async function loadBalances(m: Market, user: string): Promise<Balances> {
   const balance = async (token: string) => readU256(await read(token, 'balance_of', [user]));
-  const [strk, xstrk, sy, pt, yt, claimable] = await Promise.all([
+  const [strk, xstrk, sy, pt, yt, claimable, lp] = await Promise.all([
     balance(m.strk),
     balance(m.xstrk),
     balance(m.sy),
     balance(m.pt),
     balance(m.yt),
     readClaimable(m, user),
+    m.pool ? balance(m.pool) : Promise.resolve(0n),
   ]);
-  return { strk, xstrk, sy, pt, yt, claimable };
+  return { strk, xstrk, sy, pt, yt, claimable, lp };
 }
 
 export async function readClaimable(m: Market, user: string): Promise<bigint> {
@@ -168,6 +192,53 @@ export function claimCalls(m: Market, user: string, amountSy: bigint): Call[] {
 /** Loose SY -> xSTRK. */
 export function unwrapCalls(m: Market, user: string, amountSy: bigint): Call[] {
   return [unwrap(m, user, amountSy)];
+}
+
+function routerCall(m: Market, entrypoint: string, calldata: string[]): Call {
+  if (!m.router) throw new Error('The pool is not set up yet.');
+  return { contractAddress: m.router, entrypoint, calldata };
+}
+
+/** STRK or xSTRK -> exactly `ptOut` PT, through the pool. */
+export function buyPtCalls(m: Market, holder: string, tokenIn: string, amountIn: bigint, ptOut: bigint): Call[] {
+  return [
+    approve(tokenIn, m.router ?? '', amountIn),
+    routerCall(m, 'buy_pt', [holder, tokenIn, ...u256(amountIn), ...u256(ptOut)]),
+  ];
+}
+
+/** PT -> xSTRK, through the pool. */
+export function sellPtCalls(m: Market, holder: string, ptIn: bigint, minOut: bigint): Call[] {
+  return [approve(m.pt, m.router ?? '', ptIn), routerCall(m, 'sell_pt', [holder, ...u256(ptIn), ...u256(minOut)])];
+}
+
+/** STRK or xSTRK -> at least `ytOut` YT. Unused funds come back as xSTRK. */
+export function buyYtCalls(m: Market, holder: string, tokenIn: string, amountIn: bigint, ytOut: bigint): Call[] {
+  return [
+    approve(tokenIn, m.router ?? '', amountIn),
+    routerCall(m, 'buy_yt', [holder, tokenIn, ...u256(amountIn), ...u256(ytOut)]),
+  ];
+}
+
+/** YT -> xSTRK, through the pool. */
+export function sellYtCalls(m: Market, holder: string, ytIn: bigint, minOut: bigint): Call[] {
+  return [approve(m.yt, m.router ?? '', ytIn), routerCall(m, 'sell_yt', [holder, ...u256(ytIn), ...u256(minOut)])];
+}
+
+/** STRK or xSTRK -> pool LP. The YT from the split goes to the holder. */
+export function addLiquidityCalls(m: Market, holder: string, tokenIn: string, amountIn: bigint, minLp: bigint): Call[] {
+  return [
+    approve(tokenIn, m.router ?? '', amountIn),
+    routerCall(m, 'add_liquidity', [holder, tokenIn, ...u256(amountIn), ...u256(minLp)]),
+  ];
+}
+
+/** LP -> xSTRK + PT. */
+export function removeLiquidityCalls(m: Market, holder: string, lp: bigint, minXstrk: bigint, minPt: bigint): Call[] {
+  return [
+    approve(m.pool ?? '', m.router ?? '', lp),
+    routerCall(m, 'remove_liquidity', [holder, ...u256(lp), ...u256(minXstrk), ...u256(minPt)]),
+  ];
 }
 
 /** A call that changes nothing, for a shadow account step that only collects a balance. */

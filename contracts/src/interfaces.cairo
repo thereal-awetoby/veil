@@ -92,3 +92,137 @@ pub trait IYT<TState> {
     fn set_treasury(ref self: TState, treasury: ContractAddress);
     fn set_interest_fee_rate(ref self: TState, rate: u256);
 }
+
+/// PT/SY pool. Also the LP token (ERC20).
+#[starknet::interface]
+pub trait IMarket<TState> {
+    /// Pulls SY and PT from the caller in the pool's ratio and mints LP. Returns (LP, SY used,
+    /// PT used). The first deposit sets the implied rate from the initial anchor.
+    fn add_liquidity(
+        ref self: TState,
+        receiver: ContractAddress,
+        sy_desired: u256,
+        pt_desired: u256,
+        min_lp_out: u256,
+    ) -> (u256, u256, u256);
+    /// Burns the caller's LP. Returns (SY out, PT out). Works after expiry.
+    fn remove_liquidity(
+        ref self: TState,
+        receiver: ContractAddress,
+        lp_in: u256,
+        min_sy_out: u256,
+        min_pt_out: u256,
+    ) -> (u256, u256);
+    /// Sends SY to `receiver`, calls back the caller if `data` is not empty, then pulls
+    /// `exact_pt_in` PT from the caller. Returns SY out.
+    fn swap_exact_pt_for_sy(
+        ref self: TState,
+        receiver: ContractAddress,
+        exact_pt_in: u256,
+        min_sy_out: u256,
+        data: Span<felt252>,
+    ) -> u256;
+    /// Sends PT to `receiver`, calls back the caller if `data` is not empty, then pulls the SY
+    /// cost from the caller. Returns SY in.
+    fn swap_sy_for_exact_pt(
+        ref self: TState,
+        receiver: ContractAddress,
+        exact_pt_out: u256,
+        max_sy_in: u256,
+        data: Span<felt252>,
+    ) -> u256;
+    /// Pays exactly `exact_sy_in` for `pt_out` PT. Reverts if `pt_out` costs more; any excess
+    /// stays in the pool. Callers work out `pt_out` off-chain from the same maths.
+    fn swap_exact_sy_for_pt(
+        ref self: TState, receiver: ContractAddress, exact_sy_in: u256, pt_out: u256,
+    ) -> u256;
+    fn read_state(self: @TState) -> contracts::market_math::MarketState;
+    /// SY out for selling `exact_pt_in` PT now.
+    fn preview_sell_pt(self: @TState, exact_pt_in: u256) -> u256;
+    /// SY cost of buying `exact_pt_out` PT now.
+    fn preview_buy_pt(self: @TState, exact_pt_out: u256) -> u256;
+    fn sy(self: @TState) -> ContractAddress;
+    fn pt(self: @TState) -> ContractAddress;
+    fn yt(self: @TState) -> ContractAddress;
+    fn expiry(self: @TState) -> u64;
+    fn is_expired(self: @TState) -> bool;
+    fn initial_anchor(self: @TState) -> u256;
+    fn treasury(self: @TState) -> ContractAddress;
+    fn set_treasury(ref self: TState, treasury: ContractAddress);
+}
+
+/// Called by the market on the swap caller between paying out and collecting.
+#[starknet::interface]
+pub trait IMarketSwapCallback<TState> {
+    fn swap_callback(
+        ref self: TState, pt_in: u256, pt_out: u256, sy_in: u256, sy_out: u256, data: Span<felt252>,
+    );
+}
+
+/// Entry points for users, bound to one market. Token in is STRK or xSTRK; SY never stays with
+/// the user: what is left over comes back as xSTRK.
+#[starknet::interface]
+pub trait IRouter<TState> {
+    /// Token -> SY -> exactly `pt_out` PT. `pt_out` comes from an off-chain quote.
+    fn buy_pt(
+        ref self: TState,
+        receiver: ContractAddress,
+        token_in: ContractAddress,
+        amount_in: u256,
+        pt_out: u256,
+    ) -> u256;
+    /// PT -> SY -> xSTRK.
+    fn sell_pt(
+        ref self: TState, receiver: ContractAddress, pt_in: u256, min_xstrk_out: u256,
+    ) -> u256;
+    /// Token -> SY, then a flash swap: sell `yt_out` PT to the pool and mint PT + YT, keeping
+    /// the YT. Returns YT minted (at least `yt_out`).
+    fn buy_yt(
+        ref self: TState,
+        receiver: ContractAddress,
+        token_in: ContractAddress,
+        amount_in: u256,
+        yt_out: u256,
+    ) -> u256;
+    /// Flash swap: buy `yt_in` PT from the pool, redeem PT + YT for SY, repay. Rest -> xSTRK.
+    fn sell_yt(
+        ref self: TState, receiver: ContractAddress, yt_in: u256, min_xstrk_out: u256,
+    ) -> u256;
+    /// Token -> SY, splits part into PT + YT in the pool's ratio and deposits. YT goes to the
+    /// receiver. Returns LP.
+    fn add_liquidity(
+        ref self: TState,
+        receiver: ContractAddress,
+        token_in: ContractAddress,
+        amount_in: u256,
+        min_lp_out: u256,
+    ) -> u256;
+    /// LP -> SY + PT. SY -> xSTRK. Returns (xSTRK, PT).
+    fn remove_liquidity(
+        ref self: TState,
+        receiver: ContractAddress,
+        lp_in: u256,
+        min_xstrk_out: u256,
+        min_pt_out: u256,
+    ) -> (u256, u256);
+    fn market(self: @TState) -> ContractAddress;
+}
+
+/// Fixed-price PT offers paid in STRK.
+#[starknet::interface]
+pub trait IOfferBoard<TState> {
+    /// Escrows `pt_amount` PT from the caller at `price` STRK per PT (below 1). Returns the id.
+    fn list(ref self: TState, pt_amount: u256, price: u256) -> u64;
+    /// Buys `pt_amount` PT from offer `id`; the STRK goes straight to the maker.
+    /// Returns STRK paid.
+    fn fill(ref self: TState, id: u64, pt_amount: u256, max_strk_in: u256) -> u256;
+    /// Returns the unsold PT to the maker.
+    fn cancel(ref self: TState, id: u64) -> u256;
+    fn offer(self: @TState, id: u64) -> contracts::offer_board::Offer;
+    fn offer_count(self: @TState) -> u64;
+    /// Offers with ids in [start, end), in id order.
+    fn offers(self: @TState, start: u64, end: u64) -> Array<contracts::offer_board::Offer>;
+    fn pt(self: @TState) -> ContractAddress;
+    fn strk(self: @TState) -> ContractAddress;
+    fn expiry(self: @TState) -> u64;
+}

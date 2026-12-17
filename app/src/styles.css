@@ -376,6 +376,12 @@ h2 {
   color: #101010;
 }
 
+.mark-lp {
+  background: var(--slate-2);
+  color: var(--bone);
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+
 .mark-yt {
   background: var(--graphite);
   color: var(--bone);
@@ -388,7 +394,7 @@ h2 {
 }
 
 .pair .mark + .mark {
-  margin-left: -9px;
+  margin-left: -6px;
   box-shadow:
     inset 0 0 0 1.5px var(--bone),
     0 0 0 2px var(--graphite);
@@ -454,6 +460,32 @@ h2 {
   margin-top: 0;
   background: transparent;
   box-shadow: inset 0 0 0 1px var(--line);
+}
+
+.box.quiet.first {
+  margin-top: 14px;
+}
+
+.subtabs {
+  display: flex;
+  gap: 18px;
+  margin: 14px 4px 0;
+}
+
+.subtab {
+  padding: 4px 0;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: var(--ash);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.subtab.on {
+  border-bottom-color: var(--accent);
+  color: var(--bone);
 }
 
 .box-line {
@@ -1117,6 +1149,25 @@ h2 {
   border-top: 1px solid var(--line);
 }
 
+.offer-hint {
+  display: block;
+  margin: 12px 4px 0;
+  font-size: 14px;
+  text-align: left;
+}
+
+.rate-box {
+  display: block;
+  cursor: text;
+}
+
+.pool-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 4px 0 12px;
+}
+
 .links {
   display: flex;
   flex-wrap: wrap;
@@ -1173,8 +1224,8 @@ h2 {
 
 .toast {
   position: fixed;
+  top: calc(68px + env(safe-area-inset-top));
   right: 12px;
-  bottom: calc(94px + env(safe-area-inset-bottom));
   left: 12px;
   z-index: 20;
   display: flex;
@@ -1212,6 +1263,19 @@ h2 {
   from {
     opacity: 0;
     transform: translateY(8px);
+  }
+}
+
+@keyframes drop {
+  from {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+}
+
+@media (max-width: 959px) {
+  .toast {
+    animation-name: drop;
   }
 }
 
@@ -1454,6 +1518,7 @@ h2 {
   }
 
   .toast {
+    top: auto;
     right: 32px;
     bottom: 32px;
     left: auto;
