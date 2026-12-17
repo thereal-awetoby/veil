@@ -1,17 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { APP_NAME, EXPLORER_URL, NETWORK_NAME, YT_ADDRESS } from './config';
-import { RedeemForm, SplitForm, YieldForm, type FormProps, type Send } from './Forms';
+import { ActionPanel, type ActionTab, type Mode, type PrivateBalances, type Run } from './Actions';
+import { APP_NAME, EXPLORER_URL, NETWORK_NAME, SIMULATED_APY, YT_ADDRESS } from './config';
+import { Market } from './Market';
+import { Portfolio, type Activity } from './Portfolio';
 import {
+  Reverted,
   loadBalances,
   loadMarket,
   loadMarketState,
-  unwrapCalls,
+  toAddress,
   waitForTx,
   type Balances,
-  type Market,
+  type Market as MarketInfo,
   type MarketState,
 } from './lib/chain';
-import { daysUntil, formatDate, formatUnits, shortAddress } from './lib/units';
+import { readPrivateBalances, resolveShadow, supportsPrivate, type Shadow } from './lib/private';
+import { formatDate, formatRate, formatUnits, shortAddress } from './lib/units';
 import {
   connectWallet,
   disconnectWallet,
@@ -25,33 +29,48 @@ import {
   type Account,
   type Wallet,
 } from './lib/wallet';
+import { IconChart, IconClose, IconCopy, IconEye, IconLock, IconOut, IconStack, IconVeil, Sheet, copyText } from './ui';
 
-type Tab = 'split' | 'redeem' | 'yield';
-const TABS: { id: Tab; label: string }[] = [
-  { id: 'split', label: 'Split' },
-  { id: 'redeem', label: 'Redeem' },
-  { id: 'yield', label: 'Yield' },
+type View = 'lock' | 'portfolio' | 'market';
+const VIEWS: { id: View; label: string; Icon: typeof IconLock }[] = [
+  { id: 'lock', label: 'Lock', Icon: IconLock },
+  { id: 'portfolio', label: 'Portfolio', Icon: IconStack },
+  { id: 'market', label: 'Market', Icon: IconChart },
 ];
 
-type Status = { text: string; hash?: string };
+type Status = { text: string; tone: 'info' | 'ok' | 'error'; hash?: string };
+type Dialog = 'wallets' | 'account' | 'no-private' | null;
 
 export function App() {
   const [wallets, setWallets] = useState<Wallet[]>(() => [...walletStore.getWallets()]);
   const [wallet, setWallet] = useState<Wallet | null>(null);
   const [account, setAccount] = useState<Account | null>(null);
   const [onChain, setOnChain] = useState(true);
-  const [picking, setPicking] = useState(false);
+  const [dialog, setDialog] = useState<Dialog>(null);
 
-  const [market, setMarket] = useState<Market | null>(null);
+  const [market, setMarket] = useState<MarketInfo | null>(null);
   const [state, setState] = useState<MarketState | null>(null);
   const [balances, setBalances] = useState<Balances | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  const [tab, setTab] = useState<Tab>('split');
+  const [mode, setMode] = useState<Mode>('public');
+  const [privateApi, setPrivateApi] = useState<boolean | null>(null);
+  const [shadow, setShadow] = useState<Shadow | null>(null);
+  const [shadowBalances, setShadowBalances] = useState<Balances | null>(null);
+  const [resolving, setResolving] = useState(false);
+  const [privateBalances, setPrivateBalances] = useState<PrivateBalances | null>(null);
+  const [readingPrivate, setReadingPrivate] = useState(false);
+
+  const [view, setView] = useState<View>('lock');
+  const [tab, setTab] = useState<ActionTab>('lock');
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<Status | null>(null);
+  const [activity, setActivity] = useState<Activity[]>([]);
+  const nextId = useRef(1);
 
   const user = account?.address ?? null;
+  const holder = mode === 'private' ? (shadow?.address ?? null) : user;
+  const held = mode === 'private' ? shadowBalances : balances;
 
   useEffect(() => walletStore.subscribe((next) => setWallets([...next])), []);
 
@@ -62,20 +81,24 @@ export function App() {
       .catch((e: unknown) => setLoadError(errorText(e)));
   }, []);
 
+  // Only the acting address is polled, so the node is not asked about both together every 30 seconds.
+  const shadowAddress = shadow?.address ?? null;
   const refresh = useCallback(async () => {
     if (!market) return;
     try {
-      const [nextState, nextBalances] = await Promise.all([
+      const [nextState, nextBalances, nextShadow] = await Promise.all([
         loadMarketState(market),
-        user ? loadBalances(market, user) : Promise.resolve(null),
+        user && mode === 'public' ? loadBalances(market, user) : Promise.resolve(undefined),
+        shadowAddress && mode === 'private' ? loadBalances(market, shadowAddress) : Promise.resolve(undefined),
       ]);
       setState(nextState);
-      setBalances(nextBalances);
+      if (nextBalances) setBalances(nextBalances);
+      if (nextShadow) setShadowBalances(nextShadow);
       setLoadError(null);
     } catch (e) {
       setLoadError(errorText(e));
     }
-  }, [market, user]);
+  }, [market, user, shadowAddress, mode]);
 
   useEffect(() => {
     void refresh();
@@ -83,11 +106,21 @@ export function App() {
     return () => window.clearInterval(id);
   }, [refresh]);
 
+  /** Private state belongs to one account on one network. */
+  const forgetPrivate = useCallback(() => {
+    setMode('public');
+    setShadow(null);
+    setShadowBalances(null);
+    setPrivateBalances(null);
+  }, []);
+
   const clearWallet = useCallback(() => {
     setWallet(null);
     setAccount(null);
     setBalances(null);
-  }, []);
+    setPrivateApi(null);
+    forgetPrivate();
+  }, [forgetPrivate]);
 
   const attach = useCallback(async (w: Wallet, silent: boolean) => {
     try {
@@ -95,10 +128,11 @@ export function App() {
       setWallet(w);
       setAccount(next);
       setOnChain(await isOnChain(w));
-      setPicking(false);
+      setDialog(null);
       rememberWallet(w.name);
+      setPrivateApi(await supportsPrivate(w));
     } catch (e) {
-      if (!silent) setStatus({ text: errorText(e) });
+      if (!silent) setStatus({ tone: 'error', text: errorText(e) });
     }
   }, []);
 
@@ -114,28 +148,33 @@ export function App() {
   }, [wallets, wallet, attach]);
 
   // Follow account and network changes made in the wallet.
+  const seen = useRef({ address: user, onChain });
+  seen.current = { address: user, onChain };
   useEffect(() => {
     if (!wallet) return;
     return watchWallet(wallet, () => {
       connectWallet(wallet, true)
         .then(async (next) => {
+          const chain = await isOnChain(wallet);
+          if (next.address !== seen.current.address || chain !== seen.current.onChain) forgetPrivate();
           setAccount(next);
-          setOnChain(await isOnChain(wallet));
+          setOnChain(chain);
         })
         .catch(clearWallet);
     });
-  }, [wallet, clearWallet]);
+  }, [wallet, clearWallet, forgetPrivate]);
 
   function openConnect() {
     setStatus(null);
     if (wallets.length === 1) void attach(wallets[0], false);
-    else setPicking(true);
+    else setDialog('wallets');
   }
 
   async function disconnect() {
     if (wallet) await disconnectWallet(wallet);
     rememberWallet(null);
     clearWallet();
+    setDialog(null);
     setStatus(null);
   }
 
@@ -145,215 +184,372 @@ export function App() {
       await switchChain(wallet);
       setOnChain(await isOnChain(wallet));
     } catch (e) {
-      setStatus({ text: errorText(e) });
+      setStatus({ tone: 'error', text: errorText(e) });
     }
   }
 
-  const send: Send = async (label, build) => {
+  async function chooseMode(next: Mode) {
+    if (next === mode) return;
+    if (next === 'public') {
+      setMode('public');
+      return;
+    }
+    if (!account) return openConnect();
+    if (!privateApi) return setDialog('no-private');
+    if (!onChain) {
+      setStatus({ tone: 'error', text: `Switch your wallet to ${NETWORK_NAME} first.` });
+      return;
+    }
+    if (shadow) return setMode('private');
+    setResolving(true);
+    setStatus({ tone: 'info', text: 'Getting your shadow account from your wallet.' });
+    try {
+      const found = await resolveShadow(account);
+      setShadow(found);
+      setMode('private');
+      setStatus(null);
+    } catch (e) {
+      setStatus({ tone: 'error', text: errorText(e) });
+    } finally {
+      setResolving(false);
+    }
+  }
+
+  async function showPrivate() {
+    if (!account || !market) return;
+    setReadingPrivate(true);
+    try {
+      const found = await readPrivateBalances(account, [market.strk, market.xstrk]);
+      setPrivateBalances({
+        strk: found.get(toAddress(market.strk)) ?? 0n,
+        xstrk: found.get(toAddress(market.xstrk)) ?? 0n,
+      });
+    } catch (e) {
+      setStatus({ tone: 'error', text: errorText(e) });
+    } finally {
+      setReadingPrivate(false);
+    }
+  }
+
+  const track = (id: number, change: Partial<Activity>) =>
+    setActivity((list) => list.map((a) => (a.id === id ? { ...a, ...change } : a)));
+
+  const run: Run = async (label, build) => {
     if (!account) return false;
+    const txMode = mode;
+    const id = nextId.current++;
     setBusy(true);
-    setStatus({ text: 'Confirm in your wallet.' });
+    const entry: Activity = { id, label, mode: txMode, status: 'signing' };
+    setActivity((list) => [entry, ...list].slice(0, 8));
+    setStatus({
+      tone: 'info',
+      text:
+        txMode === 'private'
+          ? 'Confirm in your wallet. It builds a private proof first, which can take about 30 seconds.'
+          : 'Confirm in your wallet.',
+    });
     let hash: string | undefined;
     try {
-      const calls = await build();
-      const { transaction_hash } = await account.execute(calls);
-      hash = transaction_hash;
-      setStatus({ text: `${label} sent. Waiting for confirmation.`, hash });
+      const tx = await build();
+      const sent = tx.kind === 'private' ? await account.strk20InvokeTransaction(tx.actions) : await account.execute(tx.calls);
+      hash = sent.transaction_hash;
+      track(id, { status: 'pending', hash });
+      setStatus({ tone: 'info', text: `${label} sent. Waiting for the network.`, hash });
       await waitForTx(hash);
-      setStatus({ text: `${label} confirmed.`, hash });
+      track(id, { status: 'confirmed' });
+      setStatus({ tone: 'ok', text: `${label} confirmed.`, hash });
+      // Private notes changed: hide the old figures until the wallet shares them again.
+      if (txMode === 'private') setPrivateBalances(null);
       await refresh();
       return true;
     } catch (e) {
-      setStatus({ text: errorText(e), hash });
+      const text = errorText(e);
+      if (!hash) {
+        if (text === CANCELLED) setActivity((list) => list.filter((a) => a.id !== id));
+        else track(id, { status: 'failed' });
+        setStatus({ tone: 'error', text });
+      } else if (e instanceof Reverted) {
+        track(id, { status: 'failed' });
+        setStatus({ tone: 'error', text: `${label} failed. ${text}`, hash });
+      } else {
+        setStatus({ tone: 'info', text: `${label} is still waiting for the network. Check it on Voyager.`, hash });
+      }
       return false;
     } finally {
       setBusy(false);
     }
   };
 
-  const formProps: FormProps | null =
-    market && state
-      ? {
-          market,
-          state,
-          balances,
-          user,
-          canSign: !!user && onChain && !busy,
-          send,
-          connect: openConnect,
-        }
-      : null;
+  function openAction(next: ActionTab) {
+    setTab(next);
+    setView('lock');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  const canSign = !!user && onChain && !busy && !resolving;
+  const shared = market && state ? { mode, market, state, user, holder, held, privateBalances, canSign, run } : null;
 
   return (
-    <div className="page">
+    <div className="app" data-mode={mode}>
       <header className="top">
-        <div>
-          <div className="name">{APP_NAME}</div>
-          <div className="muted">{NETWORK_NAME}</div>
+        <div className="brand">
+          <span className="wordmark">{APP_NAME}</span>
+          <span className="network">{NETWORK_NAME}</span>
         </div>
-        {user ? (
-          <div className="who">
-            <a href={`${EXPLORER_URL}/contract/${user}`} target="_blank" rel="noreferrer">
-              {shortAddress(user)}
-            </a>
-            <button type="button" className="link" onClick={() => void disconnect()}>
-              Disconnect
-            </button>
-          </div>
+        <div className="mode" role="group" aria-label="Mode">
+          <button
+            type="button"
+            aria-pressed={mode === 'public'}
+            className={mode === 'public' ? 'mode-option on' : 'mode-option'}
+            onClick={() => void chooseMode('public')}
+          >
+            <IconEye size={18} />
+            <span>Public</span>
+          </button>
+          <button
+            type="button"
+            aria-pressed={mode === 'private'}
+            className={mode === 'private' ? 'mode-option on' : 'mode-option'}
+            disabled={resolving}
+            onClick={() => void chooseMode('private')}
+          >
+            <IconVeil size={18} />
+            <span>{resolving ? 'Opening…' : 'Private'}</span>
+          </button>
+        </div>
+        {user && wallet ? (
+          <button type="button" className="wallet-chip" onClick={() => setDialog('account')} aria-label="Wallet">
+            <img src={wallet.icon} alt="" width={22} height={22} />
+            <span className="wallet-address">{shortAddress(user)}</span>
+          </button>
         ) : (
-          <button type="button" className="secondary" onClick={openConnect}>
+          <button type="button" className="pill accent" onClick={openConnect}>
             Connect
           </button>
         )}
       </header>
 
-      {picking && !user && (
-        <section className="block">
+      {user && !onChain && (
+        <div className="banner">
+          <span>Your wallet is on another network.</span>
+          <button type="button" className="pill" onClick={() => void changeChain()}>
+            Switch to {NETWORK_NAME}
+          </button>
+        </div>
+      )}
+
+      {!YT_ADDRESS ? (
+        <p className="setup">Set YT_ADDRESS in src/config.ts to the deployed YT contract.</p>
+      ) : !shared ? (
+        <p className="setup">{loadError ? `Could not read the market: ${loadError}` : 'Reading the market…'}</p>
+      ) : (
+        <main className="grid" data-view={view}>
+          <div className="area in-lock area-identity">
+            <Identity
+              mode={mode}
+              market={shared.market}
+              holder={holder}
+              held={held}
+              connected={!!user}
+            />
+          </div>
+          <div className="area in-lock area-action">
+            <ActionPanel
+              {...shared}
+              tab={tab}
+              setTab={setTab}
+              connect={openConnect}
+              showPrivate={() => void showPrivate()}
+              readingPrivate={readingPrivate}
+            />
+          </div>
+          <div className="area in-portfolio area-portfolio">
+            <Portfolio
+              {...shared}
+              readingPrivate={readingPrivate}
+              showPrivate={() => void showPrivate()}
+              open={openAction}
+              connect={openConnect}
+              activity={activity}
+            />
+          </div>
+          <div className="area in-market area-market">
+            <Market market={shared.market} state={shared.state} />
+          </div>
+          {loadError && <p className="problem area-note">Could not refresh: {loadError}</p>}
+        </main>
+      )}
+
+      <nav className="tabbar" aria-label="Sections">
+        {VIEWS.map(({ id, label, Icon }) => (
+          <button
+            key={id}
+            type="button"
+            className={view === id ? 'tabbar-item on' : 'tabbar-item'}
+            aria-current={view === id ? 'page' : undefined}
+            onClick={() => setView(id)}
+          >
+            <Icon size={22} />
+            <span>{label}</span>
+          </button>
+        ))}
+      </nav>
+
+      {status && (
+        <div className={`toast ${status.tone}`} role="status">
+          <span>{status.text}</span>
+          {status.hash && (
+            <a className="icon-link" href={`${EXPLORER_URL}/tx/${status.hash}`} target="_blank" rel="noreferrer">
+              Voyager <IconOut size={16} />
+            </a>
+          )}
+          <button type="button" className="icon-button" aria-label="Dismiss" onClick={() => setStatus(null)}>
+            <IconClose size={18} />
+          </button>
+        </div>
+      )}
+
+      {dialog === 'wallets' && (
+        <Sheet title="Connect a wallet" onClose={() => setDialog(null)}>
           {wallets.length === 0 ? (
-            <p>No Starknet wallet found in this browser. On a phone, open this page in your wallet app's browser.</p>
+            <>
+              <p className="sheet-text">
+                No Starknet wallet found in this browser. On a phone, open this page in your wallet app's browser.
+              </p>
+              <button type="button" className="pill" onClick={rescanWallets}>
+                Look again
+              </button>
+            </>
           ) : (
-            <ul className="wallets">
+            <ul className="choices">
               {wallets.map((w) => (
                 <li key={w.name}>
-                  <button type="button" className="wallet" onClick={() => void attach(w, false)}>
-                    <img src={w.icon} alt="" width={24} height={24} />
-                    {w.name}
+                  <button type="button" className="choice" onClick={() => void attach(w, false)}>
+                    <img src={w.icon} alt="" width={32} height={32} />
+                    <span className="choice-name">{w.name}</span>
                   </button>
                 </li>
               ))}
             </ul>
           )}
-          <div className="actions">
-            {wallets.length === 0 && (
-              <button type="button" className="secondary" onClick={rescanWallets}>
-                Look again
-              </button>
-            )}
-            <button type="button" className="link" onClick={() => setPicking(false)}>
-              Close
-            </button>
-          </div>
-        </section>
+        </Sheet>
       )}
 
-      {user && !onChain && (
-        <section className="block">
-          <p>Your wallet is on another network.</p>
-          <button type="button" className="secondary" onClick={() => void changeChain()}>
-            Switch to {NETWORK_NAME}
+      {dialog === 'account' && wallet && user && (
+        <Sheet title={wallet.name} onClose={() => setDialog(null)}>
+          <AccountDetails address={user} />
+          <p className="sheet-text">{onChain ? `Connected on ${NETWORK_NAME}.` : 'On another network.'}</p>
+          <button type="button" className="pill" onClick={() => void disconnect()}>
+            Disconnect
           </button>
-        </section>
+        </Sheet>
       )}
 
-      {!YT_ADDRESS ? (
-        <p className="note">Set YT_ADDRESS in src/config.ts to the deployed YT contract.</p>
-      ) : (
-        <>
-          <section className="block">
-            <div className="row">
-              <span>Maturity</span>
-              <span className="value">
-                {market ? formatDate(market.expiry) : '…'}
-                {market && state && (state.expired ? ' · matured' : ` · ${daysUntil(market.expiry)} days`)}
-              </span>
-            </div>
-            <div className="row">
-              <span>xSTRK rate</span>
-              <span className="value">{state ? `1 xSTRK = ${formatUnits(state.rate)} STRK` : '…'}</span>
-            </div>
-            {state && state.rate < state.index && (
-              <p className="note">
-                The xSTRK rate is below its high of {formatUnits(state.index)} STRK. Until it recovers, each PT redeems
-                for less than 1 STRK and YT earns nothing.
-              </p>
-            )}
-          </section>
-
-          {user && balances && market && state && (
-            <section className="block">
-              <div className="row">
-                <span>STRK</span>
-                <span className="value">{formatUnits(balances.strk)}</span>
-              </div>
-              <div className="row">
-                <span>xSTRK</span>
-                <span className="value">{formatUnits(balances.xstrk)}</span>
-              </div>
-              <div className="row">
-                <span>PT</span>
-                <span className="value">{formatUnits(balances.pt)}</span>
-              </div>
-              <div className="row">
-                <span>YT</span>
-                <span className="value">{formatUnits(balances.yt)}</span>
-              </div>
-              {balances.sy > 0n && (
-                <div className="row">
-                  <span>SY</span>
-                  <span className="value">
-                    {formatUnits(balances.sy)}{' '}
-                    <button
-                      type="button"
-                      className="link"
-                      disabled={busy || !onChain}
-                      onClick={() => void send('Unwrap', async () => unwrapCalls(market, user, balances.sy))}
-                    >
-                      Unwrap
-                    </button>
-                  </span>
-                </div>
-              )}
-              {balances.pt > 0n && (
-                <p className="note">
-                  {state.rate >= state.index
-                    ? `Your PT redeems for ${formatUnits(balances.pt, 2)} STRK at maturity.`
-                    : `Your PT redeems for ${formatUnits((balances.pt * state.rate) / state.index, 2)} STRK at today's xSTRK rate.`}
-                </p>
-              )}
-            </section>
-          )}
-
-          {formProps && (
-            <section className="block">
-              <nav className="tabs">
-                {TABS.map((t) => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    className={t.id === tab ? 'tab active' : 'tab'}
-                    onClick={() => setTab(t.id)}
-                  >
-                    {t.label}
-                  </button>
-                ))}
-              </nav>
-              {tab === 'split' && <SplitForm {...formProps} />}
-              {tab === 'redeem' && <RedeemForm {...formProps} />}
-              {tab === 'yield' && <YieldForm {...formProps} />}
-            </section>
-          )}
-
-          {loadError && <p className="problem">Could not read the market: {loadError}</p>}
-        </>
-      )}
-
-      {status && (
-        <p className="status">
-          {status.text}{' '}
-          {status.hash && (
-            <a href={`${EXPLORER_URL}/tx/${status.hash}`} target="_blank" rel="noreferrer">
-              View
-            </a>
-          )}
-        </p>
+      {dialog === 'no-private' && (
+        <Sheet title="Private mode" onClose={() => setDialog(null)}>
+          <p className="sheet-text">
+            Private mode needs a wallet with Starknet Wallet API 0.10.4, such as Ready or Xverse.
+            {wallet ? ` ${wallet.name} does not offer it yet.` : ''}
+          </p>
+          <p className="sheet-text faint">
+            In private mode, a shadow account funded from your private balance holds your PT and YT. Nothing on-chain
+            links it to your wallet, but its balances and activity are public.
+          </p>
+        </Sheet>
       )}
     </div>
   );
 }
 
+function Identity(props: {
+  mode: Mode;
+  market: MarketInfo;
+  holder: string | null;
+  held: Balances | null;
+  connected: boolean;
+}) {
+  const { mode, market, holder, held } = props;
+  const pt = held?.pt ?? 0n;
+  const hasPosition = pt > 0n || (held?.yt ?? 0n) > 0n;
+  const privateMode = mode === 'private';
+
+  return (
+    <section className="identity" aria-label={privateMode ? 'Acting as your shadow account' : 'Acting as your wallet'}>
+      <div className="identity-who">
+        <span>{privateMode ? 'Shadow account' : props.connected ? 'Your wallet' : 'No wallet connected'}</span>
+        {holder && (
+          <a href={`${EXPLORER_URL}/contract/${holder}`} target="_blank" rel="noreferrer" className="identity-address">
+            {shortAddress(holder)}
+          </a>
+        )}
+      </div>
+
+      {hasPosition ? (
+        <>
+          <div className="identity-label">Due on {formatDate(market.expiry)}</div>
+          <div className="identity-figure">
+            {formatUnits(pt, 2)} <span className="unit">STRK</span>
+          </div>
+          <div className="identity-meta">
+            <span>
+              {formatUnits(pt, 2)} PT, {formatUnits(held?.yt ?? 0n, 2)} YT
+            </span>
+            <span>Yield {formatUnits(held?.claimable ?? 0n, 4)} xSTRK</span>
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="identity-label">Fixed until {formatDate(market.expiry)}</div>
+          <div className="identity-figure">
+            {formatRate(SIMULATED_APY)} <span className="unit">a year</span>
+          </div>
+          <div className="identity-meta">
+            <span className="tag">Simulated</span>
+            <span>{props.connected ? 'Nothing locked yet.' : 'Connect a wallet to lock it.'}</span>
+          </div>
+        </>
+      )}
+
+      {privateMode && (
+        <p className="identity-note">Not linked to your wallet on-chain. Its balances and activity are public.</p>
+      )}
+    </section>
+  );
+}
+
+function AccountDetails({ address }: { address: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="account">
+      <span className="account-address">{address}</span>
+      <div className="account-actions">
+        <button
+          type="button"
+          className="pill"
+          onClick={() => void copyText(address).then((ok) => setCopied(ok))}
+        >
+          <IconCopy size={16} /> {copied ? 'Copied' : 'Copy'}
+        </button>
+        <a className="pill" href={`${EXPLORER_URL}/contract/${address}`} target="_blank" rel="noreferrer">
+          Voyager <IconOut size={16} />
+        </a>
+      </div>
+    </div>
+  );
+}
+
+const CANCELLED = 'Cancelled in the wallet.';
+
+const KNOWN_ERRORS: [RegExp, string][] = [
+  [/ZERO_BALANCE/, 'There was nothing to move to your private balance.'],
+  [/NEGATIVE_DIFF/, 'This step took xSTRK out of the shadow account, so nothing went back to your private balance.'],
+  [/INSUFFICIENT_BALANCE/, 'The shadow account does not hold enough for this.'],
+];
+
 function errorText(e: unknown): string {
   const text = e instanceof Error ? e.message : String(e);
-  if (/reject|refus|abort|cancel|denied/i.test(text)) return 'Cancelled in the wallet.';
+  if (/reject|refus|abort|cancel|denied/i.test(text)) return CANCELLED;
+  for (const [pattern, message] of KNOWN_ERRORS) if (pattern.test(text)) return message;
   const reason = text.match(/'((?:SY|PT|YT|ERC20): [^']+)'/);
   if (reason) return `${reason[1]}.`;
   return text.length > 200 ? `${text.slice(0, 200)}…` : text;

@@ -18,6 +18,11 @@ export function formatUnits(value: bigint, digits = 4): string {
   return `${whole}.${frac}`;
 }
 
+/** Like formatUnits, but rounded to the nearest last digit. For quotes, where 1 wei of rounding would show as 99.99. */
+export function formatRounded(value: bigint, digits = 2): string {
+  return formatUnits(value + 10n ** BigInt(18 - digits) / 2n, digits);
+}
+
 /** Plain text for an input field: no separators, no trailing zeros. */
 export function toInputText(value: bigint): string {
   const frac = (value % ONE).toString().padStart(18, '0').replace(/0+$/, '');
@@ -44,4 +49,14 @@ export function daysUntil(unixSeconds: number): number {
 
 export function shortAddress(address: string): string {
   return `${address.slice(0, 6)}…${address.slice(-4)}`;
+}
+
+/** 18-decimal units as a float, for charts and rough maths only. */
+export function toFloat(value: bigint): number {
+  return Number(value / 10n ** 12n) / 1e6;
+}
+
+/** A fraction as a percent with two decimals, e.g. 0.065 -> "6.50%". */
+export function formatRate(fraction: number): string {
+  return `${(fraction * 100).toFixed(2)}%`;
 }

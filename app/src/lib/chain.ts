@@ -15,8 +15,13 @@ function readU256(result: string[], at = 0): bigint {
   return BigInt(result[at]) + (BigInt(result[at + 1]) << 128n);
 }
 
+/** A felt as a 0x-prefixed, 64-digit address, so addresses compare as strings. */
+export function toAddress(felt: string | bigint): string {
+  return `0x${BigInt(felt).toString(16).padStart(64, '0')}`;
+}
+
 function readAddress(result: string[]): string {
-  return `0x${BigInt(result[0]).toString(16).padStart(64, '0')}`;
+  return toAddress(result[0]);
 }
 
 function read(contractAddress: string, entrypoint: string, calldata: string[] = []): Promise<string[]> {
@@ -165,17 +170,79 @@ export function unwrapCalls(m: Market, user: string, amountSy: bigint): Call[] {
   return [unwrap(m, user, amountSy)];
 }
 
+/** A call that changes nothing, for a shadow account step that only collects a balance. */
+export function balanceCall(token: string, owner: string): Call {
+  return { contractAddress: token, entrypoint: 'balance_of', calldata: [owner] };
+}
+
 type ReceiptLike = {
   execution_status?: string;
   revert_reason?: string;
   value?: { execution_status?: string; revert_reason?: string };
 };
 
-/** Waits for a transaction and throws if it reverted. */
+/** The transaction was included but reverted. */
+export class Reverted extends Error {}
+
+/** Waits for a transaction and throws `Reverted` if it reverted. Other errors mean it is still unknown. */
 export async function waitForTx(hash: string): Promise<void> {
   const receipt = (await provider.waitForTransaction(hash, { retryInterval: 3000 })) as unknown as ReceiptLike;
   const status = receipt.value?.execution_status ?? receipt.execution_status;
   if (status === 'REVERTED') {
-    throw new Error(receipt.value?.revert_reason ?? receipt.revert_reason ?? 'Transaction reverted');
+    throw new Reverted(receipt.value?.revert_reason ?? receipt.revert_reason ?? 'Transaction reverted');
   }
+}
+
+export type RatePoint = {
+  /** Unix seconds, estimated from the block number. */
+  time: number;
+  /** STRK value of 1 xSTRK. */
+  rate: bigint;
+};
+
+async function blockTime(block: number): Promise<number> {
+  const header = (await provider.getBlock(block)) as unknown as { timestamp: number };
+  return Number(header.timestamp);
+}
+
+async function rateAt(xstrk: string, block: number): Promise<bigint | null> {
+  try {
+    const call = { contractAddress: xstrk, entrypoint: 'convert_to_assets', calldata: u256(ONE) };
+    return readU256(await provider.callContract(call, block));
+  } catch {
+    // Older blocks can be missing on pruned nodes, or predate the vault.
+    return null;
+  }
+}
+
+/**
+ * The xSTRK rate over the last `days`, read at `points` evenly spaced blocks.
+ * The first block is found from the recent block pace, then corrected once.
+ */
+export async function loadRateHistory(xstrk: string, days: number, points = 24): Promise<RatePoint[]> {
+  const head = Number(await provider.getBlockNumber());
+  const headTime = await blockTime(head);
+  const target = headTime - days * 86400;
+
+  const probe = Math.max(0, head - 20_000);
+  const pace = Math.max(0.1, (headTime - (await blockTime(probe))) / Math.max(1, head - probe));
+  let start = Math.max(0, Math.round(head - (headTime - target) / pace));
+  let startTime = await blockTime(start);
+  if (start > 0 && Math.abs(startTime - target) > 3600) {
+    const rangePace = Math.max(0.1, (headTime - startTime) / Math.max(1, head - start));
+    start = Math.min(head - 1, Math.max(0, Math.round(start - (startTime - target) / rangePace)));
+    startTime = await blockTime(start);
+  }
+
+  const span = Math.max(1, head - start);
+  const blocks = Array.from({ length: points }, (_, i) => Math.round(start + (span * i) / (points - 1)));
+  const rates: (bigint | null)[] = [];
+  for (let i = 0; i < blocks.length; i += 6) {
+    rates.push(...(await Promise.all(blocks.slice(i, i + 6).map((b) => rateAt(xstrk, b)))));
+  }
+  return blocks.flatMap((block, i) => {
+    const rate = rates[i];
+    if (rate === null || rate === 0n) return [];
+    return [{ time: Math.round(startTime + ((headTime - startTime) * (block - start)) / span), rate }];
+  });
 }

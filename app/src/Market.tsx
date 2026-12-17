@@ -1,0 +1,283 @@
+import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
+import { Fact } from './Actions';
+import { EXPLORER_URL, SIMULATED_APY } from './config';
+import { loadRateHistory, type Market as MarketInfo, type MarketState, type RatePoint } from './lib/chain';
+import { daysUntil, formatDate, formatPercent, formatRate, formatUnits, shortAddress, toFloat } from './lib/units';
+import { IconOut } from './ui';
+
+const RANGES = [
+  { days: 7, label: '1W', name: '1 week' },
+  { days: 30, label: '1M', name: '1 month' },
+  { days: 90, label: '3M', name: '3 months' },
+  { days: 180, label: '6M', name: '6 months' },
+] as const;
+
+type Loaded = RatePoint[] | 'failed';
+
+export function Market({ market, state }: { market: MarketInfo; state: MarketState }) {
+  const [days, setDays] = useState<number>(30);
+  const [cache, setCache] = useState<Record<number, Loaded>>({});
+  const [shown, setShown] = useState<number | null>(null);
+  const [asTable, setAsTable] = useState(false);
+
+  useEffect(() => {
+    if (cache[days]) {
+      setShown(days);
+      return;
+    }
+    let live = true;
+    loadRateHistory(market.xstrk, days)
+      .then((points) => points.length >= 2 ? points : ('failed' as const))
+      .catch(() => 'failed' as const)
+      .then((loaded) => {
+        if (!live) return;
+        setCache((c) => ({ ...c, [days]: loaded }));
+        setShown(days);
+      });
+    return () => {
+      live = false;
+    };
+  }, [days, cache, market.xstrk]);
+
+  const loaded = shown === null ? undefined : cache[shown];
+  const points = Array.isArray(loaded) ? loaded : null;
+  const range = RANGES.find((r) => r.days === shown) ?? RANGES[1];
+  const change = points ? growth(points) : null;
+  // Young vaults or pruned nodes can return less history than asked for.
+  const span = points && points.length > 1 ? points[points.length - 1].time - points[0].time : 0;
+  const period = points && span < range.days * 86400 * 0.9 ? `since ${shortDate(points[0].time)}` : `over ${range.name}`;
+
+  return (
+    <section className="market" aria-label="Market">
+      <div className="market-head">
+        <h2 className="list-title">xSTRK rate</h2>
+        <div className="hero-figure">
+          {formatUnits(state.rate, 4)} <span className="unit">STRK per xSTRK</span>
+        </div>
+        <p className="faint">
+          {change
+            ? `${change.total >= 0 ? 'Up' : 'Down'} ${formatRate(Math.abs(change.total))} ${period}, ${formatRate(change.yearly)} a year at that pace.`
+            : loaded === 'failed'
+              ? 'Rate history is not available from this network node right now.'
+              : 'Reading the rate history…'}
+        </p>
+      </div>
+
+      <div className="range-row">
+        <div className="segments small" role="group" aria-label="Time range">
+          {RANGES.map((r) => (
+            <button
+              key={r.days}
+              type="button"
+              aria-label={r.name}
+              aria-pressed={r.days === days}
+              className={r.days === days ? 'segment on' : 'segment'}
+              onClick={() => setDays(r.days)}
+            >
+              {r.label}
+            </button>
+          ))}
+        </div>
+        {points && (
+          <button type="button" className="text-button" onClick={() => setAsTable(!asTable)}>
+            {asTable ? 'Show chart' : 'Show values'}
+          </button>
+        )}
+      </div>
+
+      {points &&
+        (asTable ? (
+          <RateTable points={points} />
+        ) : (
+          <RateChart points={points} high={state.rate < state.index ? state.index : null} stale={shown !== days} />
+        ))}
+
+      <dl className="facts wide">
+        <Fact term="Maturity">
+          {formatDate(market.expiry)}
+          {state.expired ? ', matured' : `, ${daysUntil(market.expiry)} days left`}
+        </Fact>
+        <Fact term="Fixed rate">{formatRate(SIMULATED_APY)} a year, simulated</Fact>
+        <Fact term="Fee on yield">{formatPercent(state.feeRate)}</Fact>
+        <Fact term="Room under the deposit cap">{formatUnits(state.capLeft, 2)} xSTRK</Fact>
+        <Fact term="Contracts">
+          <span className="links">
+            <ContractLink name="SY" address={market.sy} />
+            <ContractLink name="PT" address={market.pt} />
+            <ContractLink name="YT" address={market.yt} />
+          </span>
+        </Fact>
+      </dl>
+    </section>
+  );
+}
+
+function ContractLink({ name, address }: { name: string; address: string }) {
+  return (
+    <a className="icon-link" href={`${EXPLORER_URL}/contract/${address}`} target="_blank" rel="noreferrer" title={address}>
+      {name} {shortAddress(address)} <IconOut size={14} />
+    </a>
+  );
+}
+
+function growth(points: RatePoint[]): { total: number; yearly: number } | null {
+  const first = points[0];
+  const last = points[points.length - 1];
+  const seconds = last.time - first.time;
+  if (seconds <= 0) return null;
+  const ratio = Number((last.rate * 1_000_000_000n) / first.rate) / 1e9;
+  return { total: ratio - 1, yearly: Math.pow(ratio, (365 * 86400) / seconds) - 1 };
+}
+
+const shortDate = (t: number) =>
+  new Date(t * 1000).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+
+/** Round tick step: 1, 2 or 5 times a power of ten. */
+function niceStep(span: number, count: number): number {
+  const raw = span / count;
+  const power = Math.pow(10, Math.floor(Math.log10(raw)));
+  const unit = raw / power;
+  return (unit <= 1 ? 1 : unit <= 2 ? 2 : unit <= 5 ? 5 : 10) * power;
+}
+
+// The plot is drawn in a 1000 x 1000 box stretched to the frame; lines keep their width.
+const W = 1000;
+const H = 1000;
+
+function RateChart({ points, high, stale }: { points: RatePoint[]; high: bigint | null; stale: boolean }) {
+  const [at, setAt] = useState<number | null>(null);
+  const plot = useRef<HTMLDivElement>(null);
+
+  const values = points.map((p) => toFloat(p.rate));
+  const highValue = high === null ? null : toFloat(high);
+  let lo = Math.min(...values, highValue ?? Infinity);
+  let hi = Math.max(...values, highValue ?? -Infinity);
+  // Keep a flat line from filling the frame with noise.
+  const minSpan = Math.max(hi * 0.002, 0.0002);
+  if (hi - lo < minSpan) {
+    const mid = (hi + lo) / 2;
+    lo = mid - minSpan / 2;
+    hi = mid + minSpan / 2;
+  }
+  const step = niceStep(hi - lo, 3);
+  lo = Math.floor(lo / step) * step;
+  hi = Math.ceil(hi / step) * step;
+  const ticks: number[] = [];
+  for (let v = lo; v <= hi + step / 2; v += step) ticks.push(v);
+  const decimals = Math.max(2, Math.min(6, Math.ceil(-Math.log10(step))));
+
+  const t0 = points[0].time;
+  const t1 = points[points.length - 1].time;
+  const x = (t: number) => ((t - t0) / Math.max(1, t1 - t0)) * W;
+  const y = (v: number) => H - ((v - lo) / (hi - lo)) * H;
+
+  const line = points.map((p, i) => `${i ? 'L' : 'M'}${x(p.time).toFixed(1)},${y(values[i]).toFixed(1)}`).join('');
+  const area = `${line}L${W},${H}L0,${H}Z`;
+  const last = points.length - 1;
+  const focus = at ?? last;
+  const fx = (x(points[focus].time) / W) * 100;
+  const fy = (y(values[focus]) / H) * 100;
+
+  function pick(e: PointerEvent<HTMLDivElement>) {
+    const box = plot.current?.getBoundingClientRect();
+    if (!box) return;
+    const t = t0 + ((e.clientX - box.left) / box.width) * (t1 - t0);
+    let best = 0;
+    for (let i = 1; i < points.length; i++) {
+      if (Math.abs(points[i].time - t) < Math.abs(points[best].time - t)) best = i;
+    }
+    setAt(best);
+  }
+
+  function step1(e: KeyboardEvent<HTMLDivElement>) {
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      e.preventDefault();
+      const next = focus + (e.key === 'ArrowLeft' ? -1 : 1);
+      setAt(Math.max(0, Math.min(last, next)));
+    } else if (e.key === 'Escape') setAt(null);
+  }
+
+  return (
+    <figure className={stale ? 'chart stale' : 'chart'}>
+      <div className="chart-frame">
+        <div className="y-ticks" aria-hidden="true">
+          {ticks.map((v) => (
+            <span key={v} style={{ top: `${(y(v) / H) * 100}%` }}>
+              {v.toFixed(decimals)}
+            </span>
+          ))}
+        </div>
+        <div
+          className="plot"
+          ref={plot}
+          tabIndex={0}
+          role="img"
+          aria-label={`xSTRK rate from ${shortDate(t0)} to ${shortDate(t1)}. Use the arrow keys to read values.`}
+          onPointerMove={pick}
+          onPointerDown={pick}
+          onPointerLeave={() => setAt(null)}
+          onKeyDown={step1}
+          onBlur={() => setAt(null)}
+        >
+          <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" aria-hidden="true">
+            {ticks.map((v) => (
+              <line key={v} className="gridline" x1="0" x2={W} y1={y(v)} y2={y(v)} />
+            ))}
+            {highValue !== null && <line className="ref-line" x1="0" x2={W} y1={y(highValue)} y2={y(highValue)} />}
+            <path className="rate-area" d={area} />
+            <path className="rate-line" d={line} />
+            {at !== null && <line className="cross" x1={x(points[focus].time)} x2={x(points[focus].time)} y1="0" y2={H} />}
+          </svg>
+          <span className="end-dot" style={{ left: `${fx}%`, top: `${fy}%` }} aria-hidden="true" />
+          <span
+            className={at === null ? 'tip hidden' : fx > 75 ? 'tip left' : fx < 25 ? 'tip right' : 'tip'}
+            style={{ left: `${fx}%` }}
+            aria-hidden="true"
+          >
+            {at !== null && (
+              <>
+                <strong className="num">{values[focus].toFixed(decimals + 1)}</strong>
+                <span>{shortDate(points[focus].time)}</span>
+              </>
+            )}
+          </span>
+          {highValue !== null && (
+            <span className="reference-label" style={{ top: `${(y(highValue) / H) * 100}%` }}>
+              High {highValue.toFixed(4)}
+            </span>
+          )}
+        </div>
+        <span className="sr-only" aria-live="polite">
+          {at === null ? '' : `${values[focus].toFixed(decimals + 1)} STRK on ${shortDate(points[focus].time)}`}
+        </span>
+        <div className="x-ticks" aria-hidden="true">
+          <span>{shortDate(t0)}</span>
+          <span>{shortDate(t1)}</span>
+        </div>
+      </div>
+    </figure>
+  );
+}
+
+function RateTable({ points }: { points: RatePoint[] }) {
+  return (
+    <div className="table-wrap">
+      <table className="values">
+        <thead>
+          <tr>
+            <th scope="col">Date</th>
+            <th scope="col">STRK per xSTRK</th>
+          </tr>
+        </thead>
+        <tbody>
+          {[...points].reverse().map((p) => (
+            <tr key={p.time}>
+              <td>{shortDate(p.time)}</td>
+              <td className="num">{formatUnits(p.rate, 6)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
