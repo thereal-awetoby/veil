@@ -16,11 +16,13 @@ jobs:
     timeout-minutes: 5
     env:
       RPC_URL: https://starknet-sepolia-rpc.publicnode.com
-      SY: '0x054fe5d9ca9198fb4bcc29f7027a0c09cedf2be437a924cd9c5bdcaf45295dc0'
-      YT: '0x043cfebe7f3f76f7ccdcd0c4955607a63f5bb359976a4660b7b8186533b6db59'
-      MARKET: '0x005fd95ac83714140a4b02fef923363dc5d3d2667c881d773021375e73c42da1'
+      SY: '0x022966c49cabe3f9789f44b72595899da2cc456b4b3e4da0b700a940dd1f6751'
+      YT: '0x0342565ab9e7368f821d1d19626914db79d7488cecc1ced40dfb858375213210'
+      MARKET: '0x07995054d72ea3c54564fc981ff2c33055781894af0ce11085b2acc8b5ac0a54'
       OWNER: '0x01c24c047ab832c9ede0585a0f410d85f575bcf63ca2b1c3dd0718c285bc80fe'
       TREASURY: '0x01c24c047ab832c9ede0585a0f410d85f575bcf63ca2b1c3dd0718c285bc80fe'
+      # The guardian set on SY and the pool. Empty while there is none.
+      GUARDIAN: ''
       # Set to 'true' while the pool is paused on purpose.
       EXPECT_PAUSED: 'false'
     steps:
@@ -40,6 +42,8 @@ jobs:
             owner: '0x2016836a56b71f0d02689e69e326f4f4c1b9057164ef592671cf0d37c8040c0',
             treasury: '0x3d818ad4dd6f1ff9338c2bb62480241424dd9a65f9f3284101a01cd099ad8ac',
             expiry: '0x2a2ba0a158b94b319cb00d5014e396e76c34dd51236251071035e43bc399e8',
+            pending_owner: '0xb2657a0f8a90ed8e62f4c4cceca06eacaa9b4b25751ae1ebca9280a70abd68',
+            guardian: '0x3bcb4375b910093bcf636b6b2f26b26eda2a29ef5a8ee7de44b5743c3bf9a28',
           };
           const ONE = 10n ** 18n;
 
@@ -94,6 +98,12 @@ jobs:
               call(env.YT, 'treasury'),
               call(env.MARKET, 'treasury'),
             ]);
+            const pending = await Promise.all([
+              call(env.SY, 'pending_owner'),
+              call(env.YT, 'pending_owner'),
+              call(env.MARKET, 'pending_owner'),
+            ]);
+            const guardians = await Promise.all([call(env.SY, 'guardian'), call(env.MARKET, 'guardian')]);
 
             const isPaused = paused[0] !== 0n;
             const expectPaused = env.EXPECT_PAUSED === 'true';
@@ -105,6 +115,19 @@ jobs:
               const want = padded(i < 3 ? env.OWNER : env.TREASURY);
               const got = address(r);
               check(names[i], got, got === want, `${got}, expected ${want}`);
+            });
+
+            // A proposed owner takes over as soon as it accepts. Cancel it if you did not start it.
+            ['SY handover', 'YT handover', 'Pool handover'].forEach((name, i) => {
+              const got = address(pending[i]);
+              const none = got === padded(0);
+              check(name, none ? 'none' : `waiting for ${got}`, none, `${got} is proposed as the owner`);
+            });
+
+            const wantGuardian = padded(env.GUARDIAN || 0);
+            ['SY guardian', 'Pool guardian'].forEach((name, i) => {
+              const got = address(guardians[i]);
+              check(name, got === padded(0) ? 'none' : got, got === wantGuardian, `${got}, expected ${wantGuardian}`);
             });
 
             // The xSTRK rate never falls in normal running. Below its high means xSTRK lost value.

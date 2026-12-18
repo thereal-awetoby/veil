@@ -24,6 +24,8 @@ import {
   type PoolState,
 } from './lib/amm';
 import {
+  ZERO_ADDRESS,
+  acceptOwnershipCalls,
   addLiquidityCalls,
   loadMarketState,
   loadOwners,
@@ -34,10 +36,13 @@ import {
   rateGrowth,
   redeemTreasuryInterestCalls,
   removeLiquidityCalls,
+  parseAddress,
   setFeeRateCalls,
+  setGuardianCalls,
   setPausedCalls,
   setSupplyCapCalls,
   toAddress,
+  transferOwnershipCalls,
   type Owners,
   type PoolActivity,
   type RatePoint,
@@ -319,12 +324,23 @@ function RateCompare(p: ActionProps & { pool: PoolState }) {
   );
 }
 
-/** Pausing, the deposit cap and the fee on yield. Only the wallet that owns the contracts sees this. */
+/** Contract names for a sentence: "SY, YT and the pool". */
+function contractNames(names: string[]): string {
+  return names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+}
+
+type Role = { name: string; address: string };
+
+/**
+ * Pausing, the deposit cap, the fee on yield, the guardian and handing over ownership. Only the
+ * owner wallet, a wallet proposed as the next owner and the guardian see this.
+ */
 function OwnerControls(p: ActionProps) {
   const { market, state, pool, user } = p;
   const [owners, setOwners] = useState<Owners | null>(null);
   const [treasuryInterest, setTreasuryInterest] = useState<bigint | null>(null);
-  const [sheet, setSheet] = useState<'cap' | 'fee' | null>(null);
+  const [sheet, setSheet] = useState<'cap' | 'fee' | 'guardian' | 'handover' | null>(null);
+  const [reload, setReload] = useState(0);
 
   useEffect(() => {
     let live = true;
@@ -343,16 +359,34 @@ function OwnerControls(p: ActionProps) {
     return () => {
       live = false;
     };
-  }, [market, state.expired]);
+  }, [market, state.expired, reload]);
 
   if (!owners || !user) return null;
   const me = toAddress(user);
   const ownsPool = !!market.pool && !!pool && owners.pool === me;
   const ownsSy = owners.sy === me;
   const ownsYt = owners.yt === me;
-  if (!ownsPool && !ownsSy && !ownsYt) return null;
+  const contracts: (Role & { owner: string | null; pending: string | null })[] = [
+    { name: 'SY', address: market.sy, owner: owners.sy, pending: owners.pending.sy },
+    { name: 'YT', address: market.yt, owner: owners.yt, pending: owners.pending.yt },
+    ...(market.pool ? [{ name: 'the pool', address: market.pool, owner: owners.pool, pending: owners.pending.pool }] : []),
+  ];
+  const owned = contracts.filter((c) => c.owner === me);
+  const offered = contracts.filter((c) => c.pending === me);
+  const guardsPool = !!market.pool && !!pool && !ownsPool && owners.guardian.pool === me;
+  const guardsSy = !ownsSy && owners.guardian.sy === me;
+  if (owned.length === 0 && offered.length === 0 && !guardsPool && !guardsSy) return null;
 
+  // Two-step ownership and the guardian exist on contracts deployed from December 2026 on.
+  const twoStep = owned.length > 0 && owned.every((c) => c.pending !== null);
+  const waiting = owned.filter((c) => c.pending !== null && c.pending !== ZERO_ADDRESS);
+  const guarded: Role[] = [
+    ...(ownsSy && owners.guardian.sy !== null ? [{ name: 'SY', address: market.sy }] : []),
+    ...(ownsPool && market.pool && owners.guardian.pool !== null ? [{ name: 'the pool', address: market.pool }] : []),
+  ];
+  const guardians = [owners.guardian.sy, owners.guardian.pool].filter((g): g is string => g !== null);
   const checks = healthChecks(p, owners, me);
+  const changed = () => setReload((n) => n + 1);
 
   async function collectTreasury() {
     await p.run('Collect treasury yield', async () => ({ kind: 'public', calls: redeemTreasuryInterestCalls(market.yt) }));
@@ -368,10 +402,81 @@ function OwnerControls(p: ActionProps) {
     }));
   }
 
+  async function accept() {
+    const ok = await p.run('Accept ownership', async () => ({
+      kind: 'public',
+      calls: acceptOwnershipCalls(offered.map((c) => c.address)),
+    }));
+    if (ok) changed();
+  }
+
+  async function cancelHandover() {
+    const ok = await p.run('Cancel handover', async () => ({
+      kind: 'public',
+      calls: transferOwnershipCalls(waiting.map((c) => c.address), ZERO_ADDRESS),
+    }));
+    if (ok) changed();
+  }
+
+  const offerTip = offered.length > 0 && (
+    <div className="offer-tip">
+      <span>
+        This wallet is the proposed owner of {contractNames(offered.map((c) => c.name))}. Accept to take over. The
+        current owner keeps control until you do.
+      </span>
+      <button type="button" className="pill" disabled={!p.canSign} onClick={() => void accept()}>
+        Accept
+      </button>
+    </div>
+  );
+
+  if (owned.length === 0) {
+    return (
+      <section className="list owner" aria-label={offered.length > 0 ? 'Ownership' : 'Guardian controls'}>
+        <h2 className="list-title">{offered.length > 0 ? 'Ownership' : 'Guardian controls'}</h2>
+        {offerTip}
+        {(guardsPool || guardsSy) && (
+          <>
+            <p className="fine">
+              This wallet is the guardian. It can pause the pool and lower the deposit cap. Only the owner can resume
+              trading or raise the cap.
+            </p>
+            <dl className="facts">
+              {guardsPool && pool && <Fact term="Pool">{pool.paused ? 'Paused' : 'Trading'}</Fact>}
+              {guardsSy && (
+                <Fact term="Deposit cap">
+                  {formatUnits(state.cap, 2)} xSTRK, {formatUnits(state.supply, 2)} used
+                </Fact>
+              )}
+            </dl>
+            <div className="pool-actions">
+              {guardsPool && pool && !pool.paused && (
+                <button type="button" className="pill" disabled={!p.canSign} onClick={() => void togglePause()}>
+                  Pause the pool
+                </button>
+              )}
+              {guardsSy && (
+                <button type="button" className="pill" disabled={!p.canSign} onClick={() => setSheet('cap')}>
+                  Lower cap
+                </button>
+              )}
+            </div>
+          </>
+        )}
+        {sheet === 'cap' && (
+          <Sheet title="Lower the deposit cap" onClose={() => setSheet(null)}>
+            <CapForm {...p} lowerOnly done={() => setSheet(null)} />
+          </Sheet>
+        )}
+      </section>
+    );
+  }
+
   return (
     <section className="list owner" aria-label="Owner controls">
       <h2 className="list-title">Owner controls</h2>
       <p className="fine">Only the owner wallet sees these. Each change is a transaction you confirm in your wallet.</p>
+      {offerTip}
       <dl className="facts">
         {ownsPool && pool && <Fact term="Pool">{pool.paused ? 'Paused' : 'Trading'}</Fact>}
         {ownsSy && (
@@ -380,6 +485,14 @@ function OwnerControls(p: ActionProps) {
           </Fact>
         )}
         {ownsYt && <Fact term="Fee on yield">{formatPercent(state.feeRate)}</Fact>}
+        {guardians.length > 0 && <Fact term="Guardian">{guardianText(guardians, me)}</Fact>}
+        {waiting.length > 0 && (
+          <Fact term="Handover">
+            {waiting.every((c) => c.pending === waiting[0].pending) && waiting[0].pending
+              ? `Waiting for ${shortAddress(waiting[0].pending)} to accept`
+              : 'Waiting for the new owners to accept'}
+          </Fact>
+        )}
       </dl>
       <div className="pool-actions">
         {ownsPool && pool && (
@@ -397,6 +510,21 @@ function OwnerControls(p: ActionProps) {
             Change fee
           </button>
         )}
+        {guarded.length > 0 && (
+          <button type="button" className="pill" disabled={!p.canSign} onClick={() => setSheet('guardian')}>
+            Set guardian
+          </button>
+        )}
+        {twoStep &&
+          (waiting.length > 0 ? (
+            <button type="button" className="pill" disabled={!p.canSign} onClick={() => void cancelHandover()}>
+              Cancel handover
+            </button>
+          ) : (
+            <button type="button" className="pill" disabled={!p.canSign} onClick={() => setSheet('handover')}>
+              Hand over
+            </button>
+          ))}
       </div>
       {ownsPool && (
         <p className="fine">Pausing stops swaps and new liquidity. Withdrawing liquidity, redeeming and offers keep working.</p>
@@ -442,8 +570,41 @@ function OwnerControls(p: ActionProps) {
           <FeeForm {...p} done={() => setSheet(null)} />
         </Sheet>
       )}
+      {sheet === 'guardian' && (
+        <Sheet title="Guardian" onClose={() => setSheet(null)}>
+          <GuardianForm
+            {...p}
+            contracts={guarded}
+            current={guardians.find((g) => g !== ZERO_ADDRESS) ?? null}
+            me={me}
+            done={() => {
+              setSheet(null);
+              changed();
+            }}
+          />
+        </Sheet>
+      )}
+      {sheet === 'handover' && (
+        <Sheet title="Hand over ownership" onClose={() => setSheet(null)}>
+          <HandoverForm
+            {...p}
+            contracts={owned}
+            me={me}
+            done={() => {
+              setSheet(null);
+              changed();
+            }}
+          />
+        </Sheet>
+      )}
     </section>
   );
+}
+
+function guardianText(guardians: string[], me: string): string {
+  if (guardians.some((g) => g !== guardians[0])) return 'Not the same on SY and the pool';
+  if (guardians[0] === ZERO_ADDRESS) return 'None';
+  return guardians[0] === me ? 'This wallet' : shortAddress(guardians[0]);
 }
 
 type Health = { name: string; value: string; ok: boolean };
@@ -472,6 +633,12 @@ function healthChecks(p: ActionProps, owners: Owners, me: string): Health[] {
     value: all.every((o) => o === me) ? 'This wallet, all contracts' : 'Not this wallet on every contract',
     ok: all.every((o) => o === me),
   });
+  const pending = [owners.pending.sy, owners.pending.yt, owners.pending.pool].filter(
+    (a): a is string => a !== null && a !== ZERO_ADDRESS,
+  );
+  if (pending.length > 0) {
+    list.push({ name: 'Handover', value: `Waiting for ${shortAddress(pending[0])} to accept`, ok: false });
+  }
   const treasuries = [owners.ytTreasury, ...(owners.poolTreasury ? [owners.poolTreasury] : [])];
   list.push({
     name: 'Treasury',
@@ -481,11 +648,106 @@ function healthChecks(p: ActionProps, owners: Owners, me: string): Health[] {
   return list;
 }
 
-function CapForm(p: ActionProps & { done: () => void }) {
+/** An address field for the guardian and handover forms. */
+function AddressBox(props: { label: string; side: string; value: string; onChange: (v: string) => void }) {
+  return (
+    <label className="box rate-box">
+      <span className="box-line">
+        <span>{props.label}</span>
+        <span className="faint">{props.side}</span>
+      </span>
+      <span className="box-entry">
+        <input
+          className="address-input"
+          autoComplete="off"
+          autoCapitalize="off"
+          spellCheck={false}
+          placeholder="0x…"
+          value={props.value}
+          onChange={(e: ChangeEvent<HTMLInputElement>) => props.onChange(e.target.value)}
+        />
+      </span>
+    </label>
+  );
+}
+
+function GuardianForm(p: ActionProps & { contracts: Role[]; current: string | null; me: string; done: () => void }) {
+  const [text, setText] = useState('');
+  const removing = text.trim() === '';
+  const address = removing ? ZERO_ADDRESS : parseAddress(text);
+  const problem = !removing && address === null ? 'That is not a Starknet address.' : null;
+  const ready = p.canSign && address !== null && (!removing || p.current !== null);
+
+  async function submit() {
+    if (address === null) return;
+    const ok = await p.run(removing ? 'Remove guardian' : 'Set guardian', async () => ({
+      kind: 'public',
+      calls: setGuardianCalls(
+        p.contracts.map((c) => c.address),
+        address,
+      ),
+    }));
+    if (ok) p.done();
+  }
+
+  return (
+    <>
+      <AddressBox
+        label="Guardian wallet"
+        side={p.current ? `Now ${shortAddress(p.current)}` : 'None now'}
+        value={text}
+        onChange={setText}
+      />
+      {problem && <p className="problem">{problem}</p>}
+      {address === p.me && <p className="hint">That is the owner wallet, which can already pause.</p>}
+      <Primary p={p} label={removing ? 'Remove guardian' : 'Set guardian'} disabled={!ready} onClick={() => void submit()} />
+      <p className="fine">
+        The guardian can pause the pool and lower the deposit cap on {contractNames(p.contracts.map((c) => c.name))}. It
+        cannot resume trading, raise the cap or change anything else. Use a second wallet you can reach quickly. Leave
+        the field empty to remove the guardian.
+      </p>
+    </>
+  );
+}
+
+function HandoverForm(p: ActionProps & { contracts: Role[]; me: string; done: () => void }) {
+  const [text, setText] = useState('');
+  const address = parseAddress(text);
+  const problem =
+    text.trim() !== '' && address === null ? 'That is not a Starknet address.' : address === p.me ? 'That is this wallet.' : null;
+  const ready = p.canSign && address !== null && problem === null;
+
+  async function submit() {
+    if (address === null) return;
+    const ok = await p.run('Propose new owner', async () => ({
+      kind: 'public',
+      calls: transferOwnershipCalls(
+        p.contracts.map((c) => c.address),
+        address,
+      ),
+    }));
+    if (ok) p.done();
+  }
+
+  return (
+    <>
+      <AddressBox label="New owner" side={contractNames(p.contracts.map((c) => c.name))} value={text} onChange={setText} />
+      {problem && <p className="problem">{problem}</p>}
+      <Primary p={p} label="Propose new owner" disabled={!ready} onClick={() => void submit()} />
+      <p className="fine">
+        Nothing changes until the new owner accepts from its own wallet, so a mistyped address cannot take control.
+        Until then this wallet stays the owner and can cancel. Before mainnet, hand over to a multisig account.
+      </p>
+    </>
+  );
+}
+
+function CapForm(p: ActionProps & { done: () => void; lowerOnly?: boolean }) {
   const { market, state } = p;
   const [text, setText] = useState('');
   const cap = parseUnits(text);
-  const ready = p.canSign && cap !== null;
+  const problem = p.lowerOnly && cap !== null && cap > state.cap ? 'The guardian can only lower the cap.' : null;
+  const ready = p.canSign && cap !== null && problem === null;
 
   async function submit() {
     if (cap === null) return;
@@ -514,6 +776,7 @@ function CapForm(p: ActionProps & { done: () => void }) {
           <span className="token-static">xSTRK</span>
         </span>
       </label>
+      {problem && <p className="problem">{problem}</p>}
       {cap !== null && cap <= state.supply && (
         <p className="hint">At or below what is deposited, this stops new deposits. Withdrawals keep working.</p>
       )}

@@ -25,6 +25,17 @@ function readAddress(result: string[]): string {
   return toAddress(result[0]);
 }
 
+export const ZERO_ADDRESS = toAddress(0n);
+
+/** A Starknet address typed or pasted in, or null if it is not one. */
+export function parseAddress(text: string): string | null {
+  const t = text.trim();
+  if (!/^0x[0-9a-fA-F]{1,64}$/.test(t)) return null;
+  const v = BigInt(t);
+  if (v === 0n || v >= 2n ** 251n) return null;
+  return toAddress(v);
+}
+
 function read(contractAddress: string, entrypoint: string, calldata: string[] = []): Promise<string[]> {
   return provider.callContract({ contractAddress, entrypoint, calldata });
 }
@@ -118,15 +129,36 @@ export async function loadMarketState(m: Market): Promise<MarketState> {
  * The owner of each contract, the wallet that can pause the pool and change the cap and the fee,
  * and the treasuries that receive the fee on yield (YT) and part of each swap fee (pool).
  */
-export type Owners = { sy: string; yt: string; pool: string | null; ytTreasury: string; poolTreasury: string | null };
+export type Owners = {
+  sy: string;
+  yt: string;
+  pool: string | null;
+  ytTreasury: string;
+  poolTreasury: string | null;
+  /**
+   * Wallet proposed as the next owner, which takes over once it accepts. ZERO_ADDRESS when there
+   * is none, null when the contract has no two-step ownership.
+   */
+  pending: { sy: string | null; yt: string | null; pool: string | null };
+  /** Can pause the pool and lower the deposit cap, but not undo either. ZERO_ADDRESS when none. */
+  guardian: { sy: string | null; pool: string | null };
+};
 
 export async function loadOwners(m: Market): Promise<Owners> {
-  const [sy, yt, pool, ytTreasury, poolTreasury] = await Promise.all([
+  // Contracts deployed before two-step ownership and the guardian do not have these.
+  const optional = (address: string | null, entrypoint: string) =>
+    address ? read(address, entrypoint).then(readAddress, () => null) : Promise.resolve(null);
+  const [sy, yt, pool, ytTreasury, poolTreasury, pendingSy, pendingYt, pendingPool, guardianSy, guardianPool] = await Promise.all([
     read(m.sy, 'owner'),
     read(m.yt, 'owner'),
     m.pool ? read(m.pool, 'owner') : Promise.resolve(null),
     read(m.yt, 'treasury'),
     m.pool ? read(m.pool, 'treasury') : Promise.resolve(null),
+    optional(m.sy, 'pending_owner'),
+    optional(m.yt, 'pending_owner'),
+    optional(m.pool, 'pending_owner'),
+    optional(m.sy, 'guardian'),
+    optional(m.pool, 'guardian'),
   ]);
   return {
     sy: readAddress(sy),
@@ -134,6 +166,8 @@ export async function loadOwners(m: Market): Promise<Owners> {
     pool: pool ? readAddress(pool) : null,
     ytTreasury: readAddress(ytTreasury),
     poolTreasury: poolTreasury ? readAddress(poolTreasury) : null,
+    pending: { sy: pendingSy, yt: pendingYt, pool: pendingPool },
+    guardian: { sy: guardianSy, pool: guardianPool },
   };
 }
 
@@ -147,12 +181,15 @@ export function redeemTreasuryInterestCalls(yt: string): Call[] {
   return [{ contractAddress: yt, entrypoint: 'redeem_treasury_interest', calldata: [] }];
 }
 
-/** Owner only. Pausing stops swaps and new liquidity; withdrawing liquidity keeps working. */
+/**
+ * Owner only, or the guardian to pause. Pausing stops swaps and new liquidity; withdrawing
+ * liquidity keeps working.
+ */
 export function setPausedCalls(pool: string, paused: boolean): Call[] {
   return [{ contractAddress: pool, entrypoint: 'set_paused', calldata: [paused ? '0x1' : '0x0'] }];
 }
 
-/** Owner only. A cap at or below the SY supply stops new deposits. */
+/** Owner only, or the guardian to lower it. A cap at or below the SY supply stops new deposits. */
 export function setSupplyCapCalls(sy: string, cap: bigint): Call[] {
   return [{ contractAddress: sy, entrypoint: 'set_supply_cap', calldata: u256(cap) }];
 }
@@ -160,6 +197,24 @@ export function setSupplyCapCalls(sy: string, cap: bigint): Call[] {
 /** Owner only. Share of YT yield kept for the treasury, 18 decimals, at most 20%. */
 export function setFeeRateCalls(yt: string, rate: bigint): Call[] {
   return [{ contractAddress: yt, entrypoint: 'set_interest_fee_rate', calldata: u256(rate) }];
+}
+
+/**
+ * Owner only. Proposes `owner` for each contract; that wallet takes over once it accepts, and
+ * until then nothing changes. ZERO_ADDRESS cancels a proposal.
+ */
+export function transferOwnershipCalls(contracts: string[], owner: string): Call[] {
+  return contracts.map((c) => ({ contractAddress: c, entrypoint: 'transfer_ownership', calldata: [owner] }));
+}
+
+/** The proposed owner takes over each contract. */
+export function acceptOwnershipCalls(contracts: string[]): Call[] {
+  return contracts.map((c) => ({ contractAddress: c, entrypoint: 'accept_ownership', calldata: [] }));
+}
+
+/** Owner only. Sets the guardian on the SY and the pool. ZERO_ADDRESS removes it. */
+export function setGuardianCalls(contracts: string[], guardian: string): Call[] {
+  return contracts.map((c) => ({ contractAddress: c, entrypoint: 'set_guardian', calldata: [guardian] }));
 }
 
 export type Balances = {

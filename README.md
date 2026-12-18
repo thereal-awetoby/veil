@@ -10,14 +10,16 @@ The app runs at https://awetoby.asgaya.org/veil/. The market matures on 30 June 
 
 | Contract | Address |
 |---|---|
-| YT | [`0x043cfebe7f3f76f7ccdcd0c4955607a63f5bb359976a4660b7b8186533b6db59`](https://sepolia.voyager.online/contract/0x043cfebe7f3f76f7ccdcd0c4955607a63f5bb359976a4660b7b8186533b6db59) |
-| PT | [`0x0293d86a8051903a0ad51766a78b33a6c521856e659cdda0cb8fe9b1fa735820`](https://sepolia.voyager.online/contract/0x0293d86a8051903a0ad51766a78b33a6c521856e659cdda0cb8fe9b1fa735820) |
-| SY | [`0x054fe5d9ca9198fb4bcc29f7027a0c09cedf2be437a924cd9c5bdcaf45295dc0`](https://sepolia.voyager.online/contract/0x054fe5d9ca9198fb4bcc29f7027a0c09cedf2be437a924cd9c5bdcaf45295dc0) |
-| Market (pool) | [`0x005fd95ac83714140a4b02fef923363dc5d3d2667c881d773021375e73c42da1`](https://sepolia.voyager.online/contract/0x005fd95ac83714140a4b02fef923363dc5d3d2667c881d773021375e73c42da1) |
-| Router | [`0x00b5eae5bd3c89f9e64c8f6939316edcb93d13718b83ebd6770cdadac42a79df`](https://sepolia.voyager.online/contract/0x00b5eae5bd3c89f9e64c8f6939316edcb93d13718b83ebd6770cdadac42a79df) |
-| OfferBoard | [`0x0140f1db400596fa99d7841b65b15bb4555d6aa0958a073153c17e31543f0147`](https://sepolia.voyager.online/contract/0x0140f1db400596fa99d7841b65b15bb4555d6aa0958a073153c17e31543f0147) |
+| YT | [`0x0342565ab9e7368f821d1d19626914db79d7488cecc1ced40dfb858375213210`](https://sepolia.voyager.online/contract/0x0342565ab9e7368f821d1d19626914db79d7488cecc1ced40dfb858375213210) |
+| PT | [`0x006d8f985523ed0ddea7c65eff9ec4e5a6e4e62fcc22a991fc34cac1eb2fdbfd`](https://sepolia.voyager.online/contract/0x006d8f985523ed0ddea7c65eff9ec4e5a6e4e62fcc22a991fc34cac1eb2fdbfd) |
+| SY | [`0x022966c49cabe3f9789f44b72595899da2cc456b4b3e4da0b700a940dd1f6751`](https://sepolia.voyager.online/contract/0x022966c49cabe3f9789f44b72595899da2cc456b4b3e4da0b700a940dd1f6751) |
+| Market (pool) | [`0x07995054d72ea3c54564fc981ff2c33055781894af0ce11085b2acc8b5ac0a54`](https://sepolia.voyager.online/contract/0x07995054d72ea3c54564fc981ff2c33055781894af0ce11085b2acc8b5ac0a54) |
+| Router | [`0x0709ef445c3b1cee483c29aeff0b11b27a63b8a9dc895aa653e9220a7b8cc9f2`](https://sepolia.voyager.online/contract/0x0709ef445c3b1cee483c29aeff0b11b27a63b8a9dc895aa653e9220a7b8cc9f2) |
+| OfferBoard | [`0x051ae29a4b24d5f6b370c2b1dc190a3ef14b3184329d3d9c984ba9b95ec8fc14`](https://sepolia.voyager.online/contract/0x051ae29a4b24d5f6b370c2b1dc190a3ef14b3184329d3d9c984ba9b95ec8fc14) |
 
-Deployed on 18 December 2026 over Endur's Sepolia xSTRK, and seeded with 50 STRK at a 6.3% fixed rate. The owner and treasury is `0x01c24c047ab832c9ede0585a0f410d85f575bcf63ca2b1c3dd0718c285bc80fe`.
+Deployed on 18 December 2026 over Endur's Sepolia xSTRK, with two-step ownership and the guardian role, and seeded with 50 STRK at a 6.3% fixed rate. The owner and treasury is `0x01c24c047ab832c9ede0585a0f410d85f575bcf63ca2b1c3dd0718c285bc80fe`, and no guardian is set yet.
+
+The first deployment, from earlier on 18 December 2026, is retired. Its pool is `0x005fd95ac83714140a4b02fef923363dc5d3d2667c881d773021375e73c42da1`; positions there can still be withdrawn and redeemed by calling the contracts directly.
 
 ## How it works
 
@@ -98,20 +100,22 @@ STRK on Starknet is `0x04718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f42
 
 Each contract has an owner, set in its constructor. On Sepolia the owner and treasury of all three is `0x01c24c047ab832c9ede0585a0f410d85f575bcf63ca2b1c3dd0718c285bc80fe`. The router and the offer board have no owner.
 
-| Contract | Owner can | Anyone can, even when the pool is paused |
-|---|---|---|
-| SY | `set_supply_cap` | Redeem SY for xSTRK |
-| YT | `set_interest_fee_rate` (20% at most), `set_treasury` | Redeem PT + YT, claim yield, redeem PT after maturity, `redeem_treasury_interest` after maturity |
-| Market | `set_paused`, `set_treasury` | Withdraw liquidity |
+| Contract | Owner can | Guardian can | Anyone can, even when the pool is paused |
+|---|---|---|---|
+| SY | `set_supply_cap`, `set_guardian` | Lower the cap with `set_supply_cap` | Redeem SY for xSTRK |
+| YT | `set_interest_fee_rate` (20% at most), `set_treasury` | | Redeem PT + YT, claim yield, redeem PT after maturity, `redeem_treasury_interest` after maturity |
+| Market | `set_paused`, `set_treasury`, `set_guardian` | Pause with `set_paused(true)` | Withdraw liquidity |
 
-Ownership uses OpenZeppelin's `Ownable`: `transfer_ownership` takes effect at once, and `renounce_ownership` leaves the contract with no owner for good. Neither can be undone.
+Ownership moves in two steps, with OpenZeppelin's two-step `Ownable`. `transfer_ownership` only proposes a new owner, and nothing changes until that wallet calls `accept_ownership`, so a mistyped address cannot take control. Until then the current owner can cancel by proposing the zero address. `renounce_ownership` leaves the contract with no owner for good.
 
-When the owner wallet is connected, the Market tab shows owner controls: pause or resume the pool, change the cap, change the fee, and the checks below. Each is a transaction you confirm in your wallet.
+The guardian is a second wallet that can stop things but not start them: it can pause the pool and lower the deposit cap, and only the owner can resume trading or raise the cap. There is none until the owner sets one with `set_guardian` on SY and Market; the zero address removes it.
+
+When the owner wallet is connected, the Market tab shows owner controls: pause or resume the pool, change the cap, change the fee, set the guardian, hand over ownership, and the checks below. A wallet proposed as the next owner sees an Accept button there, and the guardian sees Pause the pool and Lower cap. Each is a transaction you confirm in your wallet.
 
 ### Before mainnet
 
-- **A multisig as owner and treasury.** Create a multisig account, for example an Argent Multisig in the Argent X extension, and pass its address as the owner and treasury when deploying. Owner controls in the app then open a multisig transaction for the other signers to approve. To move an existing deployment, call `transfer_ownership` on SY, YT and Market, and `set_treasury` on YT and Market, then read `owner` and `treasury` back on each one.
-- **A fast pause.** Pausing from a multisig needs several signers. Before mainnet, consider a separate pauser role that can only pause, with the multisig alone able to resume.
+- **A multisig as owner and treasury.** Create a multisig account, for example an Argent Multisig in the Argent X extension, and pass its address as the owner and treasury when deploying. To move an existing deployment, use Hand over in the owner controls, then accept from the multisig, and call `set_treasury` on YT and Market. Owner controls in the app then open a multisig transaction for the other signers to approve.
+- **A guardian for a fast pause.** Pausing from a multisig needs several signers. Set a guardian: one wallet, kept apart from the multisig's signers, that can pause the pool and lower the cap at once. It cannot undo either, so a stolen guardian key can stop trading but not move funds or change fees.
 - **An audit.** The contracts are not audited.
 - **A low cap.** Start with a small `supply_cap` and raise it as the contracts prove out.
 - **Monitoring.** Point the monitor below at the mainnet addresses and a mainnet RPC.
@@ -119,7 +123,7 @@ When the owner wallet is connected, the Market tab shows owner controls: pause o
 
 ### Emergencies
 
-Pausing and the cap are the only brakes. Neither touches funds already in the contracts, and nothing stops users from redeeming or withdrawing.
+Pausing and the cap are the only brakes. Neither touches funds already in the contracts, and nothing stops users from redeeming or withdrawing. The owner or the guardian can apply them; only the owner can release them.
 
 ```
 # Stop swaps and new liquidity
@@ -133,7 +137,8 @@ sncast --account dev invoke --network sepolia --contract-address <MARKET_ADDRESS
 - **xSTRK loses value.** The rate falls below its high, and the monitor flags it. Pause the pool so nobody trades at stale prices, and set the cap to 0. Until the rate recovers, PT redeems for less than 1 STRK and YT earns nothing. Tell users before resuming.
 - **A suspected bug.** Pause the pool and set the cap to 0, then investigate. Redeeming, claiming, withdrawing liquidity and the offer board keep working, so users can always leave.
 - **A wrong treasury.** Call `set_treasury` on YT and Market. Fees already paid stay where they went.
-- **A lost owner key.** There is no recovery: the cap, the fee and the pause stay as they are. This is why mainnet needs a multisig.
+- **A handover you did not start.** The monitor flags any proposed owner. Cancel it with Cancel handover in the owner controls, or `transfer_ownership` to `0x0` on each contract, then find out how the owner key was used.
+- **A lost owner key.** There is no recovery: the cap, the fee and the pause stay as they are, though the guardian can still pause. This is why mainnet needs a multisig.
 
 ### Monitoring
 
@@ -141,6 +146,8 @@ sncast --account dev invoke --network sepolia --contract-address <MARKET_ADDRESS
 
 - the pool is trading, unless `EXPECT_PAUSED` is set to `'true'` in the workflow while it is paused on purpose
 - the owner of SY, YT and Market, and the treasury of YT and Market, are the expected addresses
+- no new owner is waiting to accept on SY, YT or Market
+- the guardian of SY and Market is `GUARDIAN` in the workflow, or none while it is empty
 - the xSTRK rate is at its high
 - under 90% of the deposit cap is used
 - the pool's fixed rate is between 0.5% and 30% a year
