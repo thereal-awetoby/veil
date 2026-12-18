@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent, type PointerEvent } from 'react';
 import {
   AmountBox,
   Fact,
@@ -11,7 +11,7 @@ import {
   useSpend,
   type ActionProps,
 } from './Actions';
-import { BOARD_ADDRESS, EXPLORER_URL, SIMULATED_APY, SLIPPAGE_BPS } from './config';
+import { BOARD_ADDRESS, EXPLORER_URL, FAUCET_URL, NETWORK_NAME, SIMULATED_APY, SLIPPAGE_BPS } from './config';
 import {
   impliedApy,
   less,
@@ -26,10 +26,16 @@ import {
 import {
   addLiquidityCalls,
   loadMarketState,
+  loadOwners,
   loadPoolActivity,
   loadPoolState,
   loadRateHistory,
   removeLiquidityCalls,
+  setFeeRateCalls,
+  setPausedCalls,
+  setSupplyCapCalls,
+  toAddress,
+  type Owners,
   type PoolActivity,
   type RatePoint,
 } from './lib/chain';
@@ -144,7 +150,9 @@ export function Market(p: ActionProps) {
           </div>
           <p className="faint">
             {change
-              ? `${change.total >= 0 ? 'Up' : 'Down'} ${formatRate(Math.abs(change.total))} ${period}, ${formatRate(change.yearly)} a year at that pace.`
+              ? change.total === 0 && FAUCET_URL
+                ? `Unchanged ${period}. On ${NETWORK_NAME}, xSTRK is not earning staking rewards.`
+                : `${change.total >= 0 ? 'Up' : 'Down'} ${formatRate(Math.abs(change.total))} ${period}, ${formatRate(change.yearly)} a year at that pace.`
               : loaded === 'failed'
                 ? 'Rate history is not available from this network node right now.'
                 : 'Reading the rate history…'}
@@ -246,6 +254,175 @@ export function Market(p: ActionProps) {
       </section>
       {pool && <RecentTrades activity={activity} rate={state.rate} />}
       {boardEnabled() && <Offers {...p} defaultApy={pool ? impliedApy(pool) : SIMULATED_APY} />}
+      {p.mode === 'public' && p.user && <OwnerControls {...p} />}
+    </>
+  );
+}
+
+/** Pausing, the deposit cap and the fee on yield. Only the wallet that owns the contracts sees this. */
+function OwnerControls(p: ActionProps) {
+  const { market, state, pool, user } = p;
+  const [owners, setOwners] = useState<Owners | null>(null);
+  const [sheet, setSheet] = useState<'cap' | 'fee' | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    loadOwners(market).then(
+      (o) => {
+        if (live) setOwners(o);
+      },
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [market]);
+
+  if (!owners || !user) return null;
+  const me = toAddress(user);
+  const ownsPool = !!market.pool && !!pool && owners.pool === me;
+  const ownsSy = owners.sy === me;
+  const ownsYt = owners.yt === me;
+  if (!ownsPool && !ownsSy && !ownsYt) return null;
+
+  async function togglePause() {
+    if (!market.pool || !pool) return;
+    const address = market.pool;
+    const paused = !pool.paused;
+    await p.run(paused ? 'Pause the pool' : 'Resume trading', async () => ({
+      kind: 'public',
+      calls: setPausedCalls(address, paused),
+    }));
+  }
+
+  return (
+    <section className="list owner" aria-label="Owner controls">
+      <h2 className="list-title">Owner controls</h2>
+      <p className="fine">Only the owner wallet sees these. Each change is a transaction you confirm in your wallet.</p>
+      <dl className="facts">
+        {ownsPool && pool && <Fact term="Pool">{pool.paused ? 'Paused' : 'Trading'}</Fact>}
+        {ownsSy && (
+          <Fact term="Deposit cap">
+            {formatUnits(state.cap, 2)} xSTRK, {formatUnits(state.supply, 2)} used
+          </Fact>
+        )}
+        {ownsYt && <Fact term="Fee on yield">{formatPercent(state.feeRate)}</Fact>}
+      </dl>
+      <div className="pool-actions">
+        {ownsPool && pool && (
+          <button type="button" className="pill" disabled={!p.canSign} onClick={() => void togglePause()}>
+            {pool.paused ? 'Resume trading' : 'Pause the pool'}
+          </button>
+        )}
+        {ownsSy && (
+          <button type="button" className="pill" disabled={!p.canSign} onClick={() => setSheet('cap')}>
+            Change cap
+          </button>
+        )}
+        {ownsYt && (
+          <button type="button" className="pill" disabled={!p.canSign} onClick={() => setSheet('fee')}>
+            Change fee
+          </button>
+        )}
+      </div>
+      {ownsPool && (
+        <p className="fine">Pausing stops swaps and new liquidity. Withdrawing liquidity, redeeming and offers keep working.</p>
+      )}
+      {sheet === 'cap' && (
+        <Sheet title="Deposit cap" onClose={() => setSheet(null)}>
+          <CapForm {...p} done={() => setSheet(null)} />
+        </Sheet>
+      )}
+      {sheet === 'fee' && (
+        <Sheet title="Fee on yield" onClose={() => setSheet(null)}>
+          <FeeForm {...p} done={() => setSheet(null)} />
+        </Sheet>
+      )}
+    </section>
+  );
+}
+
+function CapForm(p: ActionProps & { done: () => void }) {
+  const { market, state } = p;
+  const [text, setText] = useState('');
+  const cap = parseUnits(text);
+  const ready = p.canSign && cap !== null;
+
+  async function submit() {
+    if (cap === null) return;
+    const ok = await p.run('Set cap', async () => ({ kind: 'public', calls: setSupplyCapCalls(market.sy, cap) }));
+    if (ok) p.done();
+  }
+
+  return (
+    <>
+      <label className="box rate-box">
+        <span className="box-line">
+          <span>New cap</span>
+          <span className="faint">
+            Now {formatUnits(state.cap, 2)}, {formatUnits(state.supply, 2)} used
+          </span>
+        </span>
+        <span className="box-entry">
+          <input
+            className="amount"
+            inputMode="decimal"
+            autoComplete="off"
+            placeholder="0"
+            value={text}
+            onChange={(e: ChangeEvent<HTMLInputElement>) => setText(e.target.value)}
+          />
+          <span className="token-static">xSTRK</span>
+        </span>
+      </label>
+      {cap !== null && cap <= state.supply && (
+        <p className="hint">At or below what is deposited, this stops new deposits. Withdrawals keep working.</p>
+      )}
+      <Primary p={p} label="Set cap" disabled={!ready} onClick={() => void submit()} />
+      <p className="fine">The cap counts SY, which is 1 xSTRK each. Start low and raise it as the contracts prove out.</p>
+    </>
+  );
+}
+
+/** The YT contract refuses fees above 20%. */
+const MAX_FEE = (ONE * 20n) / 100n;
+
+function FeeForm(p: ActionProps & { done: () => void }) {
+  const { market, state } = p;
+  const [text, setText] = useState('');
+  const percent = parseUnits(text);
+  const rate = percent === null ? null : percent / 100n;
+  const problem = rate !== null && rate > MAX_FEE ? 'The fee can be at most 20%.' : null;
+  const ready = p.canSign && rate !== null && problem === null;
+
+  async function submit() {
+    if (rate === null) return;
+    const ok = await p.run('Set fee', async () => ({ kind: 'public', calls: setFeeRateCalls(market.yt, rate) }));
+    if (ok) p.done();
+  }
+
+  return (
+    <>
+      <label className="box rate-box">
+        <span className="box-line">
+          <span>New fee</span>
+          <span className="faint">Now {formatPercent(state.feeRate)}</span>
+        </span>
+        <span className="box-entry">
+          <input
+            className="amount"
+            inputMode="decimal"
+            autoComplete="off"
+            placeholder="0"
+            value={text}
+            onChange={(e: ChangeEvent<HTMLInputElement>) => setText(e.target.value)}
+          />
+          <span className="token-static">%</span>
+        </span>
+      </label>
+      {problem && <p className="problem">{problem}</p>}
+      <Primary p={p} label="Set fee" disabled={!ready} onClick={() => void submit()} />
+      <p className="fine">The share of YT's xSTRK yield the treasury takes when holders claim. It applies to every claim after the change, including yield earned before it.</p>
     </>
   );
 }
