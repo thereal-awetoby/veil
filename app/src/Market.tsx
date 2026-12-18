@@ -15,6 +15,7 @@ import { EXPLORER_URL, SIMULATED_APY, SLIPPAGE_BPS } from './config';
 import {
   impliedApy,
   less,
+  lnRateToApy,
   lpEarnings,
   ptPrice,
   quoteAddLiquidity,
@@ -25,11 +26,11 @@ import {
 import {
   addLiquidityCalls,
   loadMarketState,
-  loadPoolFees,
+  loadPoolActivity,
   loadPoolState,
   loadRateHistory,
   removeLiquidityCalls,
-  type PoolFees,
+  type PoolActivity,
   type RatePoint,
 } from './lib/chain';
 import { boardEnabled } from './lib/board';
@@ -38,6 +39,7 @@ import { Offers } from './Offers';
 import {
   ONE,
   daysUntil,
+  formatAgo,
   formatDate,
   formatPercent,
   formatRate,
@@ -48,7 +50,7 @@ import {
   toFloat,
   toInputText,
 } from './lib/units';
-import { IconOut, Sheet } from './ui';
+import { IconOut, Sheet, TokenMark } from './ui';
 
 const RANGES = [
   { days: 7, label: '1W', name: '1 week' },
@@ -59,8 +61,10 @@ const RANGES = [
 
 type Loaded = RatePoint[] | 'failed';
 
-/** Days of swap fees shown for the pool. */
+/** Days of trades and swap fees shown for the pool. */
 const FEE_DAYS = 7;
+
+type Activity = PoolActivity | 'failed' | null;
 
 /** What the pool earns before swap fees, and the xSTRK yield it assumes. */
 type Supply = { earnings: LpEarnings; xstrkApy: number; assumed: boolean };
@@ -72,7 +76,7 @@ export function Market(p: ActionProps) {
   const [cache, setCache] = useState<Record<number, Loaded>>({});
   const [shown, setShown] = useState<number | null>(null);
   const [asTable, setAsTable] = useState(false);
-  const [fees, setFees] = useState<PoolFees | 'failed' | null>(null);
+  const [activity, setActivity] = useState<Activity>(null);
 
   useEffect(() => {
     if (cache[days]) {
@@ -97,12 +101,12 @@ export function Market(p: ActionProps) {
     const address = market.pool;
     if (!address) return;
     let live = true;
-    loadPoolFees(address, FEE_DAYS).then(
-      (f) => {
-        if (live) setFees(f);
+    loadPoolActivity(address, FEE_DAYS).then(
+      (a) => {
+        if (live) setActivity(a);
       },
       () => {
-        if (live) setFees('failed');
+        if (live) setActivity('failed');
       },
     );
     return () => {
@@ -189,7 +193,7 @@ export function Market(p: ActionProps) {
                 {formatUnits(pool.totalPt, 0)} PT, {formatUnits((pool.totalSy * state.rate) / ONE, 0)} STRK in SY
               </Fact>
               {supply && <Fact term="Liquidity earns">About {formatRate(supply.earnings.total)} a year + fees</Fact>}
-              <Fact term={`Swap fees, ${FEE_DAYS} days`}>{feeText(fees, state.rate)}</Fact>
+              <Fact term={`Swap fees, ${FEE_DAYS} days`}>{feeText(activity, state.rate)}</Fact>
               {p.user && (
                 <Fact term="Your liquidity">
                   {pool.totalLp > 0n ? formatPercent(((p.held?.lp ?? 0n) * ONE) / pool.totalLp) : '0%'} of the pool
@@ -229,7 +233,7 @@ export function Market(p: ActionProps) {
         )}
         {pool && sheet === 'add' && (
           <Sheet title="Add liquidity" onClose={() => setSheet(null)}>
-            <AddLiquidity {...p} pool={pool} supply={supply} fees={fees} done={() => setSheet(null)} />
+            <AddLiquidity {...p} pool={pool} supply={supply} activity={activity} done={() => setSheet(null)} />
           </Sheet>
         )}
         {pool && sheet === 'remove' && (
@@ -238,15 +242,16 @@ export function Market(p: ActionProps) {
           </Sheet>
         )}
       </section>
+      {pool && <RecentTrades activity={activity} rate={state.rate} />}
       {boardEnabled() && <Offers {...p} defaultApy={pool ? impliedApy(pool) : SIMULATED_APY} />}
     </>
   );
 }
 
 function AddLiquidity(
-  p: ActionProps & { pool: PoolState; supply: Supply | null; fees: PoolFees | 'failed' | null; done: () => void },
+  p: ActionProps & { pool: PoolState; supply: Supply | null; activity: Activity; done: () => void },
 ) {
-  const { market, state, pool, supply, fees } = p;
+  const { market, state, pool, supply, activity } = p;
   const spend = useSpend(p);
   const quote = useMemo(() => quoteAddLiquidity(pool, state.index, spend.sy), [pool, state.index, spend.sy]);
   const problem = pool.paused ? 'The pool is paused for now.' : spend.over ? `More than your ${spend.source.where.toLowerCase()} holds.` : null;
@@ -279,7 +284,7 @@ function AddLiquidity(
       <Primary p={p} label="Add liquidity" disabled={!ready} onClick={() => void submit()} />
       <p className="fine">
         Part of your deposit becomes PT to match the pool. You keep the YT, which earns xSTRK yield on its own.
-        {supply && ` ${breakdown(supply, fees, state.rate)}`}
+        {supply && ` ${breakdown(supply, activity, state.rate)}`}
       </p>
       {spend.sheet}
     </>
@@ -336,21 +341,61 @@ function ContractLink({ name, address }: { name: string; address: string }) {
 }
 
 /** Swap fees kept by suppliers, in STRK. */
-function feeText(fees: PoolFees | 'failed' | null, rate: bigint): string {
-  if (fees === null) return 'Reading…';
-  if (fees === 'failed') return 'Not available right now';
-  if (fees.trades === 0) return 'No trades yet';
-  const strk = formatRounded((fees.lpFeesSy * rate) / ONE, 2);
-  return `${strk} STRK, ${fees.trades} ${fees.trades === 1 ? 'trade' : 'trades'}`;
+function feeText(activity: Activity, rate: bigint): string {
+  if (activity === null) return 'Reading…';
+  if (activity === 'failed') return 'Not available right now';
+  if (activity.trades === 0) return 'No trades yet';
+  const strk = formatRounded((activity.lpFeesSy * rate) / ONE, 2);
+  return `${strk} STRK, ${activity.trades} ${activity.trades === 1 ? 'trade' : 'trades'}`;
+}
+
+/** The pool's latest trades, with its fixed rate after each one. */
+function RecentTrades({ activity, rate }: { activity: Activity; rate: bigint }) {
+  const trades = activity !== null && activity !== 'failed' ? activity.recent : [];
+  return (
+    <section className="list" aria-label="Recent trades">
+      <h2 className="list-title">Recent trades</h2>
+      {activity === null && <p className="fine">Reading…</p>}
+      {activity === 'failed' && <p className="fine">Not available from this network node right now.</p>}
+      {activity !== null && activity !== 'failed' && trades.length === 0 && (
+        <p className="fine">No trades in the last {FEE_DAYS} days.</p>
+      )}
+      {trades.map((t, i) => (
+        <div key={`${t.tx}-${i}`} className="token-row">
+          <TokenMark kind="pt" />
+          <div className="token-name">
+            <span>
+              {t.bought ? 'Bought' : 'Sold'} {formatUnits(t.pt, 2)} PT
+            </span>
+            <span className="faint">
+              for {formatRounded((t.sy * rate) / ONE, 2)} STRK{t.time !== null ? `, ${formatAgo(t.time)}` : ''}
+            </span>
+          </div>
+          <div className="token-side">
+            {t.lnRateAfter !== null && <span>{formatRate(lnRateToApy(t.lnRateAfter))} a year</span>}
+            <a className="icon-link" href={`${EXPLORER_URL}/tx/${t.tx}`} target="_blank" rel="noreferrer">
+              Voyager <IconOut size={16} />
+            </a>
+          </div>
+        </div>
+      ))}
+      {trades.length > 0 && (
+        <p className="fine">
+          The rate is the pool's fixed rate after each trade. Buying or selling YT also trades PT in the pool, so
+          those trades show here too.
+        </p>
+      )}
+    </section>
+  );
 }
 
 /** Where the estimate comes from, and the fees on top. */
-function breakdown({ earnings, xstrkApy, assumed }: Supply, fees: PoolFees | 'failed' | null, rate: bigint): string {
+function breakdown({ earnings, xstrkApy, assumed }: Supply, activity: Activity, rate: bigint): string {
   const sy = Math.round(earnings.syShare * 100);
   const pace = assumed ? `assumed ${formatRate(xstrkApy)} a year` : `last month's pace, ${formatRate(xstrkApy)} a year`;
   const feeNote =
-    fees !== null && fees !== 'failed' && fees.trades > 0
-      ? ` Swap fees come on top: ${formatRounded((fees.lpFeesSy * rate) / ONE, 2)} STRK to suppliers in the last ${FEE_DAYS} days.`
+    activity !== null && activity !== 'failed' && activity.trades > 0
+      ? ` Swap fees come on top: ${formatRounded((activity.lpFeesSy * rate) / ONE, 2)} STRK to suppliers in the last ${FEE_DAYS} days.`
       : ' Swap fees come on top.';
   return (
     `The estimate is ${formatRate(earnings.fromYield)} from xSTRK yield on the ${sy}% of the pool in xSTRK (${pace}) ` +

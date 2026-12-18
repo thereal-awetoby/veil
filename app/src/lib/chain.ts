@@ -329,23 +329,41 @@ export async function loadRateHistory(xstrk: string, days: number, points = 24):
   });
 }
 
-export type PoolFees = {
+export type PoolTrade = {
+  /** True when PT left the pool (someone bought PT), false when PT came in. */
+  bought: boolean;
+  pt: bigint;
+  /** SY paid in for bought PT, or paid out for sold PT. */
+  sy: bigint;
+  tx: string;
+  /** Unix seconds, when the node gave a block number. */
+  time: number | null;
+  /** The pool's yearly ln implied rate after the trade, 18 decimals. */
+  lnRateAfter: bigint | null;
+};
+
+export type PoolActivity = {
   /** Swap fees kept by liquidity providers, in SY. The treasury's share is left out. */
   lpFeesSy: bigint;
   trades: number;
+  /** Latest trades first. */
+  recent: PoolTrade[];
 };
 
 const SWAP_EVENT = hash.getSelectorFromName('Swap');
+const RATE_EVENT = hash.getSelectorFromName('ImpliedRateUpdated');
 
 /**
- * Swap fees paid to liquidity providers over the last `days`, from the pool's Swap events.
+ * The pool's trades over the last `days`, from its events.
  * Swap data: receiver, then pt_in, pt_out, sy_in, sy_out, sy_fee, sy_to_reserve as u256.
+ * ImpliedRateUpdated data: ln_implied_rate as u256, emitted in the same transaction as its swap.
  */
-export async function loadPoolFees(pool: string, days: number): Promise<PoolFees> {
+export async function loadPoolActivity(pool: string, days: number, keep = 5): Promise<PoolActivity> {
   const latest = await head();
   const from = await blockNear(latest, latest.time - days * 86400);
+  const swaps: (PoolTrade & { block: number | null })[] = [];
+  const rates = new Map<string, bigint>();
   let lpFeesSy = 0n;
-  let trades = 0;
   let token: string | undefined;
   // 20 pages of 500 events is far beyond this pool's volume; stop there rather than loop on.
   for (let page = 0; page < 20; page++) {
@@ -353,16 +371,42 @@ export async function loadPoolFees(pool: string, days: number): Promise<PoolFees
       address: pool,
       from_block: { block_number: from.block },
       to_block: 'latest',
-      keys: [[SWAP_EVENT]],
+      keys: [[SWAP_EVENT, RATE_EVENT]],
       chunk_size: 500,
       continuation_token: token,
     });
     for (const event of chunk.events) {
+      if (BigInt(event.keys[0]) === BigInt(RATE_EVENT)) {
+        rates.set(event.transaction_hash, readU256(event.data, 0));
+        continue;
+      }
+      const ptIn = readU256(event.data, 1);
+      const bought = ptIn === 0n;
+      swaps.push({
+        bought,
+        pt: bought ? readU256(event.data, 3) : ptIn,
+        sy: bought ? readU256(event.data, 5) : readU256(event.data, 7),
+        tx: event.transaction_hash,
+        block: event.block_number ?? null,
+        time: null,
+        lnRateAfter: null,
+      });
       lpFeesSy += readU256(event.data, 9) - readU256(event.data, 11);
-      trades += 1;
     }
     token = chunk.continuation_token;
     if (!token) break;
   }
-  return { lpFeesSy, trades };
+
+  const recent = swaps.slice(-keep).reverse();
+  const blocks = [...new Set(recent.flatMap((t) => (t.block === null ? [] : [t.block])))];
+  const times = new Map(await Promise.all(blocks.map(async (b) => [b, await blockTime(b)] as const)));
+  return {
+    lpFeesSy,
+    trades: swaps.length,
+    recent: recent.map(({ block, ...t }) => ({
+      ...t,
+      time: block === null ? null : (times.get(block) ?? null),
+      lnRateAfter: rates.get(t.tx) ?? null,
+    })),
+  };
 }

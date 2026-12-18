@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActionPanel, type ActionTab, type Mode, type PrivateBalances, type Run } from './Actions';
-import { APP_NAME, EXPLORER_URL, NETWORK_NAME, SIMULATED_APY, YT_ADDRESS } from './config';
+import { APP_NAME, EXPLORER_URL, FAUCET_URL, NETWORK_NAME, SIMULATED_APY, YT_ADDRESS } from './config';
 import { Market } from './Market';
 import { Portfolio, type Activity } from './Portfolio';
 import { impliedApy, type PoolState } from './lib/amm';
@@ -44,7 +44,7 @@ const VIEWS: { id: View; label: string; Icon: typeof IconLock }[] = [
 ];
 
 type Status = { text: string; tone: 'info' | 'ok' | 'error'; hash?: string };
-type Dialog = 'wallets' | 'account' | 'no-private' | null;
+type Dialog = 'wallets' | 'account' | 'no-private' | 'about' | null;
 
 export function App() {
   const [wallets, setWallets] = useState<Wallet[]>(() => [...walletStore.getWallets()]);
@@ -386,7 +386,15 @@ export function App() {
       ) : (
         <main className="grid" data-view={view}>
           <div className="area in-lock area-identity">
-            <Identity mode={mode} market={shared.market} pool={pool} holder={holder} held={held} connected={!!user} />
+            <Identity
+              mode={mode}
+              market={shared.market}
+              pool={pool}
+              holder={holder}
+              held={held}
+              connected={!!user}
+              about={() => setDialog('about')}
+            />
           </div>
           <div className="area in-lock area-action">
             <ActionPanel {...shared} tab={tab} setTab={setTab} />
@@ -459,6 +467,12 @@ export function App() {
         </Sheet>
       )}
 
+      {dialog === 'about' && (
+        <Sheet title="How Veil works" onClose={() => setDialog(null)}>
+          <About expiry={market?.expiry ?? null} live={pool !== null} />
+        </Sheet>
+      )}
+
       {dialog === 'no-private' && (
         <Sheet title="Private mode" onClose={() => setDialog(null)}>
           <p className="sheet-text">
@@ -482,6 +496,7 @@ function Identity(props: {
   holder: string | null;
   held: Balances | null;
   connected: boolean;
+  about: () => void;
 }) {
   const { mode, market, holder, held } = props;
   const pt = held?.pt ?? 0n;
@@ -530,7 +545,50 @@ function Identity(props: {
       {privateMode && (
         <p className="identity-note">Not linked to your wallet on-chain. Its balances and activity are public.</p>
       )}
+      <button type="button" className="text-button identity-about" onClick={props.about}>
+        How Veil works
+      </button>
     </section>
+  );
+}
+
+/** A plain account of Veil for someone opening it for the first time. */
+function About({ expiry, live }: { expiry: number | null; live: boolean }) {
+  return (
+    <>
+      <p className="sheet-text">
+        <strong>Lock a rate.</strong> Pay STRK or xSTRK and get PT. Each PT is worth 1 STRK at maturity
+        {expiry ? `, on ${formatDate(expiry)},` : ','} paid in xSTRK. Buying it for less than 1 STRK now gives you a
+        fixed rate.{live ? '' : ' Until the pool is set up, the rate shown is simulated.'}
+      </p>
+      <p className="sheet-text">
+        <strong>Or keep the yield.</strong> YT collects the xSTRK staking yield until maturity. You can buy and sell PT
+        and YT in the pool before then.
+      </p>
+      <p className="sheet-text">
+        <strong>Supply liquidity.</strong> The pool holds xSTRK and PT. Suppliers earn the xSTRK yield, the fixed rate on
+        the PT, and swap fees.
+      </p>
+      <p className="sheet-text">
+        <strong>Private mode.</strong> A shadow account funded from your private balance makes the same calls. Nothing
+        on-chain links it to your wallet, but its balances and activity are public.
+      </p>
+      <p className="sheet-text">
+        <strong>Rates are in STRK, not dollars.</strong> What you get back is fixed in STRK. Its dollar value moves with
+        the STRK price.
+      </p>
+      {FAUCET_URL && (
+        <>
+          <p className="sheet-text">
+            <strong>Testnet only.</strong> Veil runs on Starknet {NETWORK_NAME} and its contracts are not audited. To try
+            it, get free test STRK from the Starknet faucet.
+          </p>
+          <a className="pill accent" href={FAUCET_URL} target="_blank" rel="noreferrer">
+            Get {NETWORK_NAME} STRK
+          </a>
+        </>
+      )}
+    </>
   );
 }
 

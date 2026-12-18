@@ -43,6 +43,17 @@ export function formatDate(unixSeconds: number): string {
   });
 }
 
+/** How long ago, in the largest whole unit: "4 min ago", "2 hours ago", "3 days ago". */
+export function formatAgo(unixSeconds: number): string {
+  const seconds = Math.max(0, Math.floor(Date.now() / 1000 - unixSeconds));
+  if (seconds < 60) return 'just now';
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} min ago`;
+  const hours = Math.floor(seconds / 3600);
+  if (hours < 24) return `${hours} ${hours === 1 ? 'hour' : 'hours'} ago`;
+  const days = Math.floor(hours / 24);
+  return `${days} ${days === 1 ? 'day' : 'days'} ago`;
+}
+
 export function daysUntil(unixSeconds: number): number {
   return Math.max(0, Math.ceil((unixSeconds - Date.now() / 1000) / 86400));
 }
