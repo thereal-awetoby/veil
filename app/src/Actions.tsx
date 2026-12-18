@@ -9,6 +9,7 @@ import {
   quoteBuyPt,
   quoteSellPt,
   quoteSellYt,
+  ytBreakEven,
   ytCost,
   ytForSy,
   type PoolState,
@@ -399,7 +400,17 @@ function BuyYt(p: ActionProps & { pool: PoolState }) {
   // Each YT bought sells a PT into the pool, which stops buying near its limit.
   const capped = fill !== null && fill.yt > 0n && fill.used * 1000n < spend.sy * 999n;
   const quote = fill && !capped ? less(fill.yt, SLIPPAGE_BPS.buyYt) : null;
-  const apy = impliedApy(pool);
+  // The router mints exactly `quote` YT and sends the rest back, so the YT cost what `quote` costs.
+  const breakEven = useMemo(() => {
+    if (quote === null || quote === 0n) return null;
+    try {
+      const cost = (ytCost(pool, state.index, now(), quote) * state.rate) / ONE;
+      return ytBreakEven(cost, quote, state.feeRate, market.expiry, now());
+    } catch {
+      return null;
+    }
+  }, [pool, state.index, state.rate, state.feeRate, market.expiry, quote]);
+  const poolApy = impliedApy(pool);
 
   let problem: string | null = null;
   if (state.expired) problem = 'This market has matured.';
@@ -437,13 +448,17 @@ function BuyYt(p: ActionProps & { pool: PoolState }) {
         </div>
       </div>
       <dl className="facts">
-        <Fact term="Break-even yield">{formatRate(apy)} a year</Fact>
+        <Fact term="Break-even yield">
+          {breakEven !== null ? `${formatRate(breakEven)} a year` : spend.amount !== null && spend.amount > 0n ? '–' : 'Enter an amount'}
+        </Fact>
+        <Fact term="Pool rate, before fees and size">{formatRate(poolApy)} a year</Fact>
       </dl>
       {problem && <p className="problem">{problem}</p>}
       <Primary p={p} label="Buy YT" disabled={!ready} onClick={() => void submit()} />
       <p className="fine">
-        YT gains if xSTRK yields more than {formatRate(apy)} a year until maturity, and loses if it yields less. Unused
-        funds come back as xSTRK.
+        YT gains if xSTRK yields more than the break-even until maturity, and loses if it yields less.
+        {state.feeRate > 0n && ` The break-even includes the ${formatPercent(state.feeRate)} fee on yield.`} Unused funds come
+        back as xSTRK.
       </p>
       {spend.sheet}
     </>

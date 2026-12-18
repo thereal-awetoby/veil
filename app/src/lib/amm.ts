@@ -194,6 +194,17 @@ export function lockedApy(strkIn: bigint, ptOut: bigint, expiry: number, now: nu
   return Math.pow(Number((ptOut * 10n ** 9n) / strkIn) / 1e9, 1 / years) - 1;
 }
 
+/**
+ * Yearly xSTRK yield at which `yt` YT bought for `strkIn` STRK earn their cost back by `expiry`,
+ * after the fee on yield. Each YT earns the yield on 1 STRK.
+ */
+export function ytBreakEven(strkIn: bigint, yt: bigint, feeRate: bigint, expiry: number, now: number): number {
+  const kept = (yt * (ONE - feeRate)) / ONE;
+  if (strkIn === 0n || kept === 0n) return 0;
+  const years = Math.max(1, expiry - now) / Number(YEAR);
+  return Math.pow(1 + Number((strkIn * 10n ** 9n) / kept) / 1e9, 1 / years) - 1;
+}
+
 /** LP minted by the router's add_liquidity for `sy` SY: split into PT, then deposit. */
 export function quoteAddLiquidity(s: PoolState, index: bigint, sy: bigint): { lp: bigint; yt: bigint } {
   if (s.totalLp === 0n) return { lp: 0n, yt: 0n };

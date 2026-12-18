@@ -103,6 +103,8 @@ export function Market(p: ActionProps) {
     };
   }, [days, cache, market.xstrk]);
 
+  // Read the trades again whenever the pool changes, after your trades or anyone else's.
+  const poolKey = pool ? `${pool.totalPt}:${pool.totalSy}:${pool.totalLp}` : '';
   useEffect(() => {
     const address = market.pool;
     if (!address) return;
@@ -112,13 +114,14 @@ export function Market(p: ActionProps) {
         if (live) setActivity(a);
       },
       () => {
-        if (live) setActivity('failed');
+        // Keep the trades already shown if reading them again fails.
+        if (live) setActivity((shown) => (shown === null || shown === 'failed' ? 'failed' : shown));
       },
     );
     return () => {
       live = false;
     };
-  }, [market.pool]);
+  }, [market.pool, poolKey]);
 
   const loaded = shown === null ? undefined : cache[shown];
   const points = Array.isArray(loaded) ? loaded : null;
