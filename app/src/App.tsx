@@ -22,7 +22,9 @@ import { formatDate, formatRate, formatUnits, shortAddress } from './lib/units';
 import {
   connectWallet,
   disconnectWallet,
-  isOnChain,
+  chainName,
+  isOurChain,
+  walletChain,
   lastWallet,
   onPhone,
   rememberWallet,
@@ -51,6 +53,9 @@ export function App() {
   const [wallet, setWallet] = useState<Wallet | null>(null);
   const [account, setAccount] = useState<Account | null>(null);
   const [onChain, setOnChain] = useState(true);
+  // The wallet's network when it is not ours, and whether asking it to switch failed.
+  const [otherChain, setOtherChain] = useState<string | null>(null);
+  const [switchFailed, setSwitchFailed] = useState(false);
   const [dialog, setDialog] = useState<Dialog>(null);
 
   const [market, setMarket] = useState<MarketInfo | null>(null);
@@ -146,7 +151,7 @@ export function App() {
       const next = await connectWallet(w, silent);
       setWallet(w);
       setAccount(next);
-      setOnChain(await isOnChain(w));
+      await readChain(w);
       setDialog(null);
       rememberWallet(w.name);
       setPrivateApi(await supportsPrivate(w));
@@ -174,14 +179,29 @@ export function App() {
     return watchWallet(wallet, () => {
       connectWallet(wallet, true)
         .then(async (next) => {
-          const chain = await isOnChain(wallet);
+          const id = await walletChain(wallet);
+          const chain = isOurChain(id);
           if (next.address !== seen.current.address || chain !== seen.current.onChain) forgetPrivate();
           setAccount(next);
-          setOnChain(chain);
+          showChain(id);
         })
         .catch(clearWallet);
     });
   }, [wallet, clearWallet, forgetPrivate]);
+
+  // On phones the network is switched in the wallet app, which may not tell the page. Look again on return.
+  useEffect(() => {
+    if (!wallet || onChain) return;
+    const look = () => {
+      if (document.visibilityState === 'visible') walletChain(wallet).then(showChain, () => undefined);
+    };
+    document.addEventListener('visibilitychange', look);
+    window.addEventListener('focus', look);
+    return () => {
+      document.removeEventListener('visibilitychange', look);
+      window.removeEventListener('focus', look);
+    };
+  }, [wallet, onChain]);
 
   function openConnect() {
     setStatus(null);
@@ -197,11 +217,32 @@ export function App() {
     setStatus(null);
   }
 
+  function showChain(id: bigint) {
+    const ours = isOurChain(id);
+    setOnChain(ours);
+    setOtherChain(ours ? null : chainName(id));
+    if (ours) setSwitchFailed(false);
+  }
+
+  async function readChain(w: Wallet) {
+    showChain(await walletChain(w));
+  }
+
   async function changeChain() {
     if (!wallet) return;
     try {
       await switchChain(wallet);
-      setOnChain(await isOnChain(wallet));
+      await readChain(wallet);
+    } catch {
+      // Some wallets, like Braavos on phones, cannot switch for a page. The banner says what to do.
+      setSwitchFailed(true);
+    }
+  }
+
+  async function checkChain() {
+    if (!wallet) return;
+    try {
+      await readChain(wallet);
     } catch (e) {
       setStatus({ tone: 'error', text: errorText(e) });
     }
@@ -372,10 +413,23 @@ export function App() {
 
       {user && !onChain && (
         <div className="banner">
-          <span>Your wallet is on another network.</span>
-          <button type="button" className="pill" onClick={() => void changeChain()}>
-            Switch to {NETWORK_NAME}
-          </button>
+          {switchFailed ? (
+            <>
+              <span>
+                Your wallet can't switch from here. Switch it to {NETWORK_NAME} in the wallet, then come back.
+              </span>
+              <button type="button" className="pill" onClick={() => void checkChain()}>
+                Check again
+              </button>
+            </>
+          ) : (
+            <>
+              <span>Your wallet is on {otherChain ?? 'another network'}.</span>
+              <button type="button" className="pill" onClick={() => void changeChain()}>
+                Switch to {NETWORK_NAME}
+              </button>
+            </>
+          )}
         </div>
       )}
 
@@ -460,7 +514,7 @@ export function App() {
       {dialog === 'account' && wallet && user && (
         <Sheet title={wallet.name} onClose={() => setDialog(null)}>
           <AccountDetails address={user} />
-          <p className="sheet-text">{onChain ? `Connected on ${NETWORK_NAME}.` : 'On another network.'}</p>
+          <p className="sheet-text">{onChain ? `Connected on ${NETWORK_NAME}.` : `On ${otherChain ?? 'another network'}.`}</p>
           <button type="button" className="pill" onClick={() => void disconnect()}>
             Disconnect
           </button>
