@@ -92,19 +92,61 @@ sncast --account dev invoke --network sepolia --contract-address <MARKET_ADDRESS
 
 STRK on Starknet is `0x04718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938d`.
 
-### Owner controls
+## Operations
 
-The owner set in the constructors can do the following. When the owner wallet is connected, the Market tab has buttons to pause the pool, change the cap and change the fee.
+### Who controls what
 
-- **Cap deposits.** `set_supply_cap` on SY. A cap at or below the current supply stops new deposits; withdrawals are not affected. Start low and raise it slowly.
-- **Pause the pool.** `set_paused` on Market stops swaps and new liquidity. Removing liquidity, redeeming PT and YT, and the offer board keep working.
-- **Set fees and the treasury.** `set_interest_fee_rate` on YT (20% at most) and `set_treasury` on YT and Market.
+Each contract has an owner, set in its constructor. On Sepolia the owner and treasury of all three is `0x01c24c047ab832c9ede0585a0f410d85f575bcf63ca2b1c3dd0718c285bc80fe`. The router and the offer board have no owner.
+
+| Contract | Owner can | Anyone can, even when the pool is paused |
+|---|---|---|
+| SY | `set_supply_cap` | Redeem SY for xSTRK |
+| YT | `set_interest_fee_rate` (20% at most), `set_treasury` | Redeem PT + YT, claim yield, redeem PT after maturity, `redeem_treasury_interest` after maturity |
+| Market | `set_paused`, `set_treasury` | Withdraw liquidity |
+
+Ownership uses OpenZeppelin's `Ownable`: `transfer_ownership` takes effect at once, and `renounce_ownership` leaves the contract with no owner for good. Neither can be undone.
+
+When the owner wallet is connected, the Market tab shows owner controls: pause or resume the pool, change the cap, change the fee, and the checks below. Each is a transaction you confirm in your wallet.
+
+### Before mainnet
+
+- **A multisig as owner and treasury.** Create a multisig account, for example an Argent Multisig in the Argent X extension, and pass its address as the owner and treasury when deploying. Owner controls in the app then open a multisig transaction for the other signers to approve. To move an existing deployment, call `transfer_ownership` on SY, YT and Market, and `set_treasury` on YT and Market, then read `owner` and `treasury` back on each one.
+- **A fast pause.** Pausing from a multisig needs several signers. Before mainnet, consider a separate pauser role that can only pause, with the multisig alone able to resume.
+- **An audit.** The contracts are not audited.
+- **A low cap.** Start with a small `supply_cap` and raise it as the contracts prove out.
+- **Monitoring.** Point the monitor below at the mainnet addresses and a mainnet RPC.
+- **The app.** Set the mainnet addresses, `EXPLORER_URL`, an RPC that serves events and old blocks, and leave `FAUCET_URL` empty.
+
+### Emergencies
+
+Pausing and the cap are the only brakes. Neither touches funds already in the contracts, and nothing stops users from redeeming or withdrawing.
 
 ```
-sncast --account dev invoke --network sepolia --contract-address <SY_ADDRESS> --function set_supply_cap --arguments '0'
+# Stop swaps and new liquidity
 sncast --account dev invoke --network sepolia --contract-address <MARKET_ADDRESS> --function set_paused --arguments 'true'
+# Stop new deposits
+sncast --account dev invoke --network sepolia --contract-address <SY_ADDRESS> --function set_supply_cap --arguments '0'
+# Resume
 sncast --account dev invoke --network sepolia --contract-address <MARKET_ADDRESS> --function set_paused --arguments 'false'
 ```
+
+- **xSTRK loses value.** The rate falls below its high, and the monitor flags it. Pause the pool so nobody trades at stale prices, and set the cap to 0. Until the rate recovers, PT redeems for less than 1 STRK and YT earns nothing. Tell users before resuming.
+- **A suspected bug.** Pause the pool and set the cap to 0, then investigate. Redeeming, claiming, withdrawing liquidity and the offer board keep working, so users can always leave.
+- **A wrong treasury.** Call `set_treasury` on YT and Market. Fees already paid stay where they went.
+- **A lost owner key.** There is no recovery: the cap, the fee and the pause stay as they are. This is why mainnet needs a multisig.
+
+### Monitoring
+
+`.github/workflows/monitor.yml` reads the Sepolia contracts every hour, and on demand from the Actions tab. A run fails when something needs the owner, and GitHub emails whoever last changed the schedule in that file. Each run lists its checks in the run summary:
+
+- the pool is trading, unless `EXPECT_PAUSED` is set to `'true'` in the workflow while it is paused on purpose
+- the owner of SY, YT and Market, and the treasury of YT and Market, are the expected addresses
+- the xSTRK rate is at its high
+- under 90% of the deposit cap is used
+- the pool's fixed rate is between 0.5% and 30% a year
+- more than two weeks are left to maturity
+
+It needs no secrets: it only reads public state through a public RPC. The owner controls in the app show the same checks.
 
 ## App
 

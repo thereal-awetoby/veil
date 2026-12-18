@@ -1,5 +1,7 @@
 /// SY wraps an ERC-4626 yield token (Endur xSTRK) 1:1.
 /// exchange_rate() is the STRK value of 1 SY, read from the vault.
+/// The owner sets the supply cap. The guardian can only lower it, which stops new deposits;
+/// redeeming always works. Ownership moves in two steps: the new owner has to accept it.
 #[starknet::contract]
 pub mod SY {
     use contracts::interfaces::{
@@ -19,7 +21,7 @@ pub mod SY {
     impl ERC20MixinImpl = ERC20Component::ERC20MixinImpl<ContractState>;
     impl ERC20InternalImpl = ERC20Component::InternalImpl<ContractState>;
     #[abi(embed_v0)]
-    impl OwnableMixinImpl = OwnableComponent::OwnableMixinImpl<ContractState>;
+    impl OwnableTwoStepMixinImpl = OwnableComponent::OwnableTwoStepMixinImpl<ContractState>;
     impl OwnableInternalImpl = OwnableComponent::InternalImpl<ContractState>;
 
     #[storage]
@@ -31,6 +33,7 @@ pub mod SY {
         yield_token: ContractAddress,
         asset: ContractAddress,
         supply_cap: u256,
+        guardian: ContractAddress,
     }
 
     #[event]
@@ -43,6 +46,7 @@ pub mod SY {
         Deposit: Deposit,
         Redeem: Redeem,
         SupplyCapSet: SupplyCapSet,
+        GuardianSet: GuardianSet,
     }
 
     #[derive(Drop, starknet::Event)]
@@ -70,6 +74,11 @@ pub mod SY {
     #[derive(Drop, starknet::Event)]
     pub struct SupplyCapSet {
         pub supply_cap: u256,
+    }
+
+    #[derive(Drop, starknet::Event)]
+    pub struct GuardianSet {
+        pub guardian: ContractAddress,
     }
 
     #[constructor]
@@ -179,9 +188,35 @@ pub mod SY {
         }
 
         fn set_supply_cap(ref self: ContractState, supply_cap: u256) {
-            self.ownable.assert_only_owner();
+            if !self._caller_is_owner() {
+                self._assert_guardian();
+                assert(supply_cap <= self.supply_cap.read(), 'SY: only owner raises cap');
+            }
             self.supply_cap.write(supply_cap);
             self.emit(SupplyCapSet { supply_cap });
+        }
+
+        fn guardian(self: @ContractState) -> ContractAddress {
+            self.guardian.read()
+        }
+
+        fn set_guardian(ref self: ContractState, guardian: ContractAddress) {
+            self.ownable.assert_only_owner();
+            self.guardian.write(guardian);
+            self.emit(GuardianSet { guardian });
+        }
+    }
+
+    #[generate_trait]
+    impl InternalImpl of InternalTrait {
+        fn _caller_is_owner(self: @ContractState) -> bool {
+            get_caller_address() == self.ownable.Ownable_owner.read()
+        }
+
+        fn _assert_guardian(self: @ContractState) {
+            let guardian = self.guardian.read();
+            let caller = get_caller_address();
+            assert(!guardian.is_zero() && caller == guardian, 'SY: not owner or guardian');
         }
     }
 }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ActionPanel, type ActionTab, type Mode, type PrivateBalances, type Run } from './Actions';
-import { APP_NAME, EXPLORER_URL, FAUCET_URL, NETWORK_NAME, SIMULATED_APY, YT_ADDRESS } from './config';
+import { ActionPanel, type ActionSub, type ActionTab, type Mode, type PrivateBalances, type Run } from './Actions';
+import { APP_NAME, EXPLORER_URL, FAUCET_URL, NETWORK_NAME, PRIVATE_WALLET_API, SIMULATED_APY, YT_ADDRESS } from './config';
+import { Calculator } from './Calculator';
 import { Market } from './Market';
 import { Portfolio, type Activity } from './Portfolio';
 import { impliedApy, type PoolState } from './lib/amm';
@@ -11,11 +12,14 @@ import {
   loadMarket,
   loadMarketState,
   loadPoolState,
+  loadRateHistory,
+  rateGrowth,
   toAddress,
   waitForTx,
   type Balances,
   type Market as MarketInfo,
   type MarketState,
+  type RatePoint,
 } from './lib/chain';
 import { readPrivateBalances, resolveShadow, supportsPrivate, type Shadow } from './lib/private';
 import { formatDate, formatRate, formatUnits, shortAddress } from './lib/units';
@@ -45,8 +49,10 @@ const VIEWS: { id: View; label: string; Icon: typeof IconLock }[] = [
   { id: 'market', label: 'Market', Icon: IconChart },
 ];
 
-type Status = { text: string; tone: 'info' | 'ok' | 'error'; hash?: string };
-type Dialog = 'wallets' | 'account' | 'no-private' | 'about' | null;
+/** A transaction in flight: waiting on the wallet (which builds the proof in private mode), then the network. */
+type Flow = { label: string; mode: Mode; stage: 'wallet' | 'network'; started: number };
+type Status = { text: string; tone: 'info' | 'ok' | 'error'; hash?: string; flow?: Flow };
+type Dialog = 'wallets' | 'account' | 'no-private' | 'about' | 'privacy' | null;
 
 export function App() {
   const [wallets, setWallets] = useState<Wallet[]>(() => [...walletStore.getWallets()]);
@@ -64,6 +70,7 @@ export function App() {
   const [offers, setOffers] = useState<Offer[]>([]);
   const [balances, setBalances] = useState<Balances | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [month, setMonth] = useState<RatePoint[] | 'failed' | null>(null);
 
   const [mode, setMode] = useState<Mode>('public');
   const [privateApi, setPrivateApi] = useState<boolean | null>(null);
@@ -75,6 +82,9 @@ export function App() {
 
   const [view, setView] = useState<View>('lock');
   const [tab, setTab] = useState<ActionTab>('lock');
+  // Set when another view opens a tab on one side, such as Sell YT. `visit` resets the form.
+  const [sub, setSub] = useState<ActionSub | null>(null);
+  const [visit, setVisit] = useState(0);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<Status | null>(null);
   const [activity, setActivity] = useState<Activity[]>([]);
@@ -99,6 +109,22 @@ export function App() {
       .then(setMarket)
       .catch((e: unknown) => setLoadError(errorText(e)));
   }, []);
+
+  // A month of the xSTRK rate: the Market chart, the floating yield and the calculator all use it.
+  useEffect(() => {
+    if (!market) return;
+    let live = true;
+    loadRateHistory(market.xstrk, 30)
+      .then((points) => (points.length >= 2 ? points : ('failed' as const)))
+      .catch(() => 'failed' as const)
+      .then((loaded) => {
+        if (live) setMonth(loaded);
+      });
+    return () => {
+      live = false;
+    };
+  }, [market]);
+  const pace = Array.isArray(month) ? (rateGrowth(month)?.yearly ?? null) : null;
 
   // Only the acting address is polled, so the node is not asked about both together every 30 seconds.
   const shadowAddress = shadow?.address ?? null;
@@ -127,7 +153,17 @@ export function App() {
   useEffect(() => {
     void refresh();
     const id = window.setInterval(() => void refresh(), 30_000);
-    return () => window.clearInterval(id);
+    // Coming back from the wallet app or another tab: read again rather than wait for the next tick.
+    const back = () => {
+      if (document.visibilityState === 'visible') void refresh();
+    };
+    document.addEventListener('visibilitychange', back);
+    window.addEventListener('focus', back);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', back);
+      window.removeEventListener('focus', back);
+    };
   }, [refresh]);
 
   /** Private state belongs to one account on one network. */
@@ -301,20 +337,15 @@ export function App() {
     setBusy(true);
     const entry: Activity = { id, label, mode: txMode, status: 'signing' };
     setActivity((list) => [entry, ...list].slice(0, 8));
-    setStatus({
-      tone: 'info',
-      text:
-        txMode === 'private'
-          ? 'Confirm in your wallet. It builds a private proof first, which can take about 30 seconds.'
-          : 'Confirm in your wallet.',
-    });
+    const flow: Flow = { label, mode: txMode, stage: 'wallet', started: Date.now() };
+    setStatus({ tone: 'info', text: `${label}: confirm in your wallet.`, flow });
     let hash: string | undefined;
     try {
       const tx = await build();
       const sent = tx.kind === 'private' ? await account.strk20InvokeTransaction(tx.actions) : await account.execute(tx.calls);
       hash = sent.transaction_hash;
       track(id, { status: 'pending', hash });
-      setStatus({ tone: 'info', text: `${label} sent. Waiting for the network.`, hash });
+      setStatus({ tone: 'info', text: `${label} sent. Waiting for the network.`, hash, flow: { ...flow, stage: 'network' } });
       await waitForTx(hash);
       track(id, { status: 'confirmed' });
       setStatus({ tone: 'ok', text: `${label} confirmed.`, hash });
@@ -340,8 +371,10 @@ export function App() {
     }
   };
 
-  function openAction(next: ActionTab) {
+  function openAction(next: ActionTab, side: ActionSub | null = null) {
     setTab(next);
+    setSub(side);
+    setVisit((v) => v + 1);
     setView('lock');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
@@ -368,6 +401,9 @@ export function App() {
             setView('market');
             window.setTimeout(() => document.querySelector('.offers')?.scrollIntoView({ behavior: 'smooth' }), 50);
           },
+          month,
+          pace,
+          explainPrivacy: () => setDialog('privacy'),
         }
       : null;
 
@@ -448,13 +484,17 @@ export function App() {
               held={held}
               connected={!!user}
               about={() => setDialog('about')}
+              privacy={() => setDialog('privacy')}
             />
           </div>
           <div className="area in-lock area-action">
-            <ActionPanel {...shared} tab={tab} setTab={setTab} />
+            <ActionPanel {...shared} tab={tab} setTab={setTab} sub={sub} visit={visit} />
+          </div>
+          <div className="area in-lock area-calc">
+            <Calculator {...shared} />
           </div>
           <div className="area in-portfolio area-portfolio">
-            <Portfolio {...shared} open={openAction} activity={activity} />
+            <Portfolio {...shared} open={openAction} activity={activity} showMarket={() => setView('market')} />
           </div>
           <div className="area in-market area-market">
             <Market {...shared} />
@@ -478,7 +518,10 @@ export function App() {
         ))}
       </nav>
 
-      {status && (
+      {status?.flow && (
+        <Progress flow={status.flow} hash={status.hash} onDismiss={() => setStatus(null)} />
+      )}
+      {status && !status.flow && (
         <div className={`toast ${status.tone}`} role="status">
           <span>{status.text}</span>
           {status.hash && (
@@ -530,13 +573,16 @@ export function App() {
       {dialog === 'no-private' && (
         <Sheet title="Private mode" onClose={() => setDialog(null)}>
           <p className="sheet-text">
-            Private mode needs a wallet with Starknet Wallet API 0.10.4, such as Ready or Xverse.
+            Private mode needs a wallet with Starknet Wallet API {PRIVATE_WALLET_API}, such as Ready or Xverse.
             {wallet ? ` ${wallet.name} does not offer it yet.` : ''}
           </p>
-          <p className="sheet-text faint">
-            In private mode, a shadow account funded from your private balance holds your PT and YT. Nothing on-chain
-            links it to your wallet, but its balances and activity are public.
-          </p>
+          <Privacy />
+        </Sheet>
+      )}
+
+      {dialog === 'privacy' && (
+        <Sheet title="What stays private" onClose={() => setDialog(null)}>
+          <Privacy />
         </Sheet>
       )}
     </div>
@@ -551,6 +597,7 @@ function Identity(props: {
   held: Balances | null;
   connected: boolean;
   about: () => void;
+  privacy: () => void;
 }) {
   const { mode, market, holder, held } = props;
   const pt = held?.pt ?? 0n;
@@ -599,10 +646,106 @@ function Identity(props: {
       {privateMode && (
         <p className="identity-note">Not linked to your wallet on-chain. Its balances and activity are public.</p>
       )}
-      <button type="button" className="text-button identity-about" onClick={props.about}>
-        How Veil works
-      </button>
+      <div className="identity-links">
+        <button type="button" className="text-button" onClick={props.about}>
+          How Veil works
+        </button>
+        {privateMode && (
+          <button type="button" className="text-button" onClick={props.privacy}>
+            What stays private
+          </button>
+        )}
+      </div>
     </section>
+  );
+}
+
+/** What private mode hides and what it does not, in plain terms. */
+function Privacy() {
+  return (
+    <>
+      <p className="sheet-text">
+        In private mode a shadow account makes the calls for you. Your wallet controls it through the STRK20 privacy
+        pool, funding it from your private balance and taking exits back there.
+      </p>
+      <div className="privacy">
+        <div>
+          <h3 className="privacy-head">Stays private</h3>
+          <ul>
+            <li>That the shadow account is yours.</li>
+            <li>Your private balance in the privacy pool.</li>
+            <li>Which deposit into the pool paid for what the shadow account does.</li>
+          </ul>
+        </div>
+        <div>
+          <h3 className="privacy-head">Public</h3>
+          <ul>
+            <li>The shadow account's address, balances, positions and trades.</li>
+            <li>Amounts moved into and out of the shadow account, and when.</li>
+            <li>Deposits into the privacy pool from your wallet, with their amounts and times.</li>
+          </ul>
+        </div>
+      </div>
+      <h3 className="privacy-head">Keeping the link hidden</h3>
+      <ul className="privacy-tips">
+        <li>Do not move the exact amount you just deposited into the privacy pool.</li>
+        <li>Leave time between a deposit and using private mode.</li>
+        <li>Send exits back to your private balance, not straight to your wallet.</li>
+      </ul>
+    </>
+  );
+}
+
+/** Steps of a transaction in flight, with the time spent on it. A private proof takes about 30 seconds. */
+function Progress({ flow, hash, onDismiss }: { flow: Flow; hash?: string; onDismiss: () => void }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+  const seconds = Math.max(0, Math.floor((now - flow.started) / 1000));
+  const clock = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+  const proving = flow.mode === 'private' && flow.stage === 'wallet';
+  const steps =
+    flow.mode === 'private'
+      ? ['Confirm in your wallet', 'Your wallet builds a private proof, about 30 seconds', 'The network confirms it']
+      : ['Confirm in your wallet', 'The network confirms it'];
+  const current = flow.stage === 'wallet' ? 0 : steps.length - 1;
+  // While the wallet works, both of its steps are current: the page cannot tell them apart.
+  const isCurrent = (i: number) => i === current || (proving && i === 1);
+  const fill = proving ? Math.min(0.92, seconds / 40) : null;
+  return (
+    <div className="toast info progress" role="status">
+      <div className="progress-body">
+        <div className="progress-head">
+          <strong>{flow.label}</strong>
+          <span className="faint num" aria-hidden="true">
+            {clock}
+          </span>
+        </div>
+        <ol className="progress-steps">
+          {steps.map((s, i) => (
+            <li key={s} className={i < current ? 'done' : isCurrent(i) ? 'now' : ''}>
+              {s}
+            </li>
+          ))}
+        </ol>
+        {fill !== null && (
+          <div className="progress-track" aria-hidden="true">
+            <div className="progress-fill" style={{ width: `${fill * 100}%` }} />
+          </div>
+        )}
+        {proving && seconds > 60 && <p className="progress-note">Still working. Proofs can take longer on a phone.</p>}
+        {hash && (
+          <a className="icon-link" href={`${EXPLORER_URL}/tx/${hash}`} target="_blank" rel="noreferrer">
+            Voyager <IconOut size={16} />
+          </a>
+        )}
+      </div>
+      <button type="button" className="icon-button" aria-label="Dismiss" onClick={onDismiss}>
+        <IconClose size={18} />
+      </button>
+    </div>
   );
 }
 

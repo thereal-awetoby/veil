@@ -2,8 +2,9 @@
 /// PT/SY pool for one maturity, following Pendle V2's market: the curve and fees are in
 /// `market_math`. The contract is also the LP token. Swap fees are paid in SY; a share goes to
 /// the treasury and the rest stays with LPs. Trading closes at expiry; withdrawals stay open.
-/// The owner can pause swaps and new liquidity, for example while a bug is looked into.
-/// Removing liquidity is never paused.
+/// The owner can pause swaps and new liquidity, for example while a bug is looked into, and so
+/// can the guardian, which cannot unpause or change anything else. Removing liquidity is never
+/// paused. Ownership moves in two steps: the new owner has to accept it.
 ///
 /// Tokens move by pull: the market sends its side first, calls the caller back if `data` is
 /// not empty (for flash swaps), then pulls the caller's side with transfer_from.
@@ -35,7 +36,7 @@ pub mod Market {
     impl ERC20MixinImpl = ERC20Component::ERC20MixinImpl<ContractState>;
     impl ERC20InternalImpl = ERC20Component::InternalImpl<ContractState>;
     #[abi(embed_v0)]
-    impl OwnableMixinImpl = OwnableComponent::OwnableMixinImpl<ContractState>;
+    impl OwnableTwoStepMixinImpl = OwnableComponent::OwnableTwoStepMixinImpl<ContractState>;
     impl OwnableInternalImpl = OwnableComponent::InternalImpl<ContractState>;
 
     #[storage]
@@ -58,6 +59,7 @@ pub mod Market {
         treasury: ContractAddress,
         entered: bool,
         paused: bool,
+        guardian: ContractAddress,
     }
 
     #[event]
@@ -73,6 +75,7 @@ pub mod Market {
         ImpliedRateUpdated: ImpliedRateUpdated,
         TreasurySet: TreasurySet,
         PausedSet: PausedSet,
+        GuardianSet: GuardianSet,
     }
 
     #[derive(Drop, starknet::Event)]
@@ -119,6 +122,11 @@ pub mod Market {
     #[derive(Drop, starknet::Event)]
     pub struct PausedSet {
         pub paused: bool,
+    }
+
+    #[derive(Drop, starknet::Event)]
+    pub struct GuardianSet {
+        pub guardian: ContractAddress,
     }
 
     #[constructor]
@@ -380,9 +388,22 @@ pub mod Market {
         }
 
         fn set_paused(ref self: ContractState, paused: bool) {
-            self.ownable.assert_only_owner();
+            if !self._caller_is_owner() {
+                self._assert_guardian();
+                assert(paused, 'Market: only owner unpauses');
+            }
             self.paused.write(paused);
             self.emit(PausedSet { paused });
+        }
+
+        fn guardian(self: @ContractState) -> ContractAddress {
+            self.guardian.read()
+        }
+
+        fn set_guardian(ref self: ContractState, guardian: ContractAddress) {
+            self.ownable.assert_only_owner();
+            self.guardian.write(guardian);
+            self.emit(GuardianSet { guardian });
         }
     }
 
@@ -414,6 +435,16 @@ pub mod Market {
 
         fn _assert_not_paused(self: @ContractState) {
             assert(!self.paused.read(), 'Market: paused');
+        }
+
+        fn _caller_is_owner(self: @ContractState) -> bool {
+            get_caller_address() == self.ownable.Ownable_owner.read()
+        }
+
+        fn _assert_guardian(self: @ContractState) {
+            let guardian = self.guardian.read();
+            let caller = get_caller_address();
+            assert(!guardian.is_zero() && caller == guardian, 'Market: not owner or guardian');
         }
 
         fn _state(self: @ContractState) -> MarketState {

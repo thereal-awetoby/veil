@@ -1,0 +1,505 @@
+name: Deploy to Sepolia
+
+# One-off deploy of the Veil contracts to Starknet Sepolia, with two-step ownership and the
+# guardian role. It runs on pushes to arena branches while this file is on them. Remove the
+# file once the deploy is done.
+#
+# The tests run first. The deployer is a new account: the run prints its address and waits up
+# to 45 minutes for 200 STRK to arrive on Sepolia. What the deploy does not spend goes back to
+# the owner wallet at the end.
+#
+# If a run stops, re-run it: it continues from the state kept in the Actions cache, which
+# holds the deployer's key until the deploy is done. Once done, the key is deleted from the
+# cache and only the record of the deploy is kept, so later runs just check it again.
+on:
+  push:
+    branches: ['arena/**']
+
+permissions:
+  contents: read
+  # Deletes the deployer's key from the Actions cache once the deploy is done.
+  actions: write
+
+concurrency:
+  group: deploy-sepolia
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      RPC: https://starknet-sepolia-rpc.publicnode.com
+      STRK: '0x04718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938d'
+      XSTRK: '0x042de5b868da876768213c48019b8d46cd484e66013ae3275f8a4b97b31fc7eb'
+      OWNER: '0x01c24c047ab832c9ede0585a0f410d85f575bcf63ca2b1c3dd0718c285bc80fe'
+      # STRK the deployer stakes to seed the pool. The LP tokens and the YT go to the owner.
+      SEED: '50000000000000000000'
+      # What to send the deployer. It needs SEED plus fees; the rest comes back.
+      ASK: '200'
+    defaults:
+      run:
+        working-directory: contracts
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: software-mansion/setup-scarb@2a96b748888e3329ee44ac9ac073d930e692b3cd # v1.6.2
+        with:
+          scarb-version: 2.22.0
+          cache: false
+
+      - uses: foundry-rs/setup-snfoundry@375610cdd37e7ea1271b527ba7ddcc317f7e0fae # v6.0.1
+        with:
+          starknet-foundry-version: 0.65.0
+
+      - name: Build and test
+        run: |
+          scarb --version
+          sncast --version
+          scarb build
+          snforge test
+
+      - name: Restore deploy state
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.starknet_accounts
+            contracts/deployment.json
+          key: veil-sepolia-2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: veil-sepolia-2-
+
+      - name: Deploy, seed and check
+        id: deploy
+        shell: python3 {0}
+        run: |
+          import http.client, json, os, re, subprocess, time, urllib.request
+
+          RPC = os.environ['RPC']
+          STRK, XSTRK, OWNER = (hex(int(os.environ[k], 16)) for k in ('STRK', 'XSTRK', 'OWNER'))
+          SEED = int(os.environ['SEED'])
+          ASK = int(os.environ['ASK'])
+          SUMMARY = os.environ.get('GITHUB_STEP_SUMMARY', os.devnull)
+          EXPLORER = 'https://sepolia.voyager.online'
+          SN_SEPOLIA = 0x534E5F5345504F4C4941
+          ONE = 10**18
+          SMOKE = 2 * ONE  # STRK spent on the router test
+          FEES = 140 * ONE  # headroom for network fees; the last deploy spent about 110 STRK
+          WAIT = 45 * 60  # how long a run waits for the deployer's STRK
+          ACC = 'veil-deployer'
+          ACCOUNTS = os.path.expanduser('~/.starknet_accounts/starknet_open_zeppelin_accounts.json')
+          STATE = 'deployment.json'
+
+
+          class Failure(Exception):
+              def __init__(self, message, output=''):
+                  super().__init__(message)
+                  self.output = output
+
+
+          def log(msg):
+              print(msg, flush=True)
+
+
+          try:
+              with open(STATE) as f:
+                  out = json.load(f)
+              log('Resuming from the last run.')
+          except FileNotFoundError:
+              out = {}
+          out['owner'] = OWNER
+          for key in ('classes', 'contracts', 'transactions', 'checks'):
+              out.setdefault(key, {})
+          out.setdefault('done', [])
+
+
+          def save():
+              with open(STATE, 'w') as f:
+                  json.dump(out, f, indent=2)
+
+
+          def mark(step):
+              if step not in out['done']:
+                  out['done'].append(step)
+              save()
+
+
+          def sncast(*args, want, tx=False, account=True):
+              cmd = ['sncast'] + (['--account', ACC] if account else []) + ['--json']
+              if tx:
+                  cmd += ['--wait', '--wait-timeout', '600']
+              cmd += [str(a) for a in args]
+              # Reads are retried. Transactions are not, so nothing is sent twice.
+              tries = 1 if tx else 4
+              for attempt in range(tries):
+                  log('$ ' + ' '.join(cmd))
+                  p = subprocess.run(cmd, capture_output=True, text=True)
+                  for text in (p.stdout.strip(), p.stderr.strip()):
+                      if text:
+                          log(text)
+                  if p.returncode == 0:
+                      for line in reversed(p.stdout.splitlines()):
+                          try:
+                              obj = json.loads(line)
+                          except ValueError:
+                              continue
+                          if isinstance(obj, dict) and want in obj:
+                              return obj
+                      raise Failure(f'sncast {args[0]} printed no {want}')
+                  if attempt + 1 < tries:
+                      time.sleep(5 * (attempt + 1))
+              raise Failure(f'sncast {" ".join(str(a) for a in args[:2])} failed, see the log above',
+                            p.stdout + p.stderr)
+
+
+          def rpc(method, *params):
+              body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': list(params)}).encode()
+              for attempt in range(4):
+                  try:
+                      req = urllib.request.Request(RPC, data=body, headers={'Content-Type': 'application/json'})
+                      with urllib.request.urlopen(req, timeout=60) as r:
+                          res = json.load(r)
+                      return res.get('result'), res.get('error')
+                  except (OSError, ValueError, http.client.HTTPException) as e:
+                      if attempt == 3:
+                          raise Failure(f'RPC {method}: {e}')
+                      time.sleep(5 * (attempt + 1))
+
+
+          def u256(v):
+              return [v & ((1 << 128) - 1), v >> 128]
+
+
+          def read_u256(felts, i=0):
+              return felts[i] + (felts[i + 1] << 128)
+
+
+          def call(contract, fn, *calldata):
+              args = ['call', '--url', RPC, '--contract-address', contract, '--function', fn]
+              if calldata:
+                  args += ['--calldata', *calldata]
+              res = sncast(*args, want='response', account=False)
+              # With an ABI, sncast puts the decoded value in `response` and the felts in `response_raw`.
+              raw = res['response_raw'] if 'response_raw' in res else res['response']
+              return [int(str(x), 0) for x in raw]
+
+
+          def addr(value):
+              return '0x' + format(value, '064x')
+
+
+          def bal(token, who):
+              return read_u256(call(token, 'balance_of', who))
+
+
+          def is_deployed(address):
+              result, _ = rpc('starknet_getClassHashAt', 'latest', address)
+              return result is not None
+
+
+          def invoke(name, contract, fn, *calldata):
+              res = sncast('invoke', '--url', RPC, '--contract-address', contract, '--function', fn,
+                           '--calldata', *calldata, want='transaction_hash', tx=True)
+              out['transactions'][name] = res['transaction_hash']
+              save()
+
+
+          def declare(name):
+              # Classes that did not change since the last deploy are already on chain.
+              known = sncast('utils', 'class-hash', '--contract-name', name, want='class_hash',
+                             account=False)['class_hash']
+              declared, _ = rpc('starknet_getClass', 'latest', known)
+              if declared is not None:
+                  log(f'{name} is already declared as {known}')
+                  out['classes'][name] = known
+                  save()
+                  return
+              try:
+                  res = sncast('declare', '--url', RPC, '--contract-name', name, want='class_hash', tx=True)
+                  out['transactions'][f'declare {name}'] = res['transaction_hash']
+                  out['classes'][name] = res['class_hash']
+              except Failure as e:
+                  # Declared by an earlier run that stopped before saving it.
+                  found = re.search(r'class hash (0x[0-9a-fA-F]+) is already declared', e.output)
+                  if not found:
+                      raise
+                  out['classes'][name] = found.group(1)
+              save()
+
+
+          def deploy(name, arguments):
+              address = out['contracts'].get(name)
+              if address and is_deployed(address):
+                  return address
+              res = sncast('deploy', '--url', RPC, '--class-hash', out['classes'][name], '--arguments', arguments,
+                           want='contract_address', tx=True)
+              out['contracts'][name] = res['contract_address']
+              out['transactions'][f'deploy {name}'] = res['transaction_hash']
+              save()
+              return res['contract_address']
+
+
+          def strk(v):
+              return f'{v / ONE:,.4f}'.rstrip('0').rstrip('.')
+
+
+          def report():
+              record = json.dumps(out, separators=(',', ':'))
+              log('VEIL_DEPLOYMENT ' + record)
+              annotate('notice', 'VEIL_DEPLOYMENT', record)
+
+
+          def annotate(level, title, message):
+              message = message.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+              print(f'::{level} title={title}::{message}', flush=True)
+
+
+          def summary(lines):
+              with open(SUMMARY, 'a') as f:
+                  f.write('\n'.join(lines) + '\n')
+
+
+          def account_address():
+              try:
+                  with open(ACCOUNTS) as f:
+                      data = json.load(f)
+              except FileNotFoundError:
+                  return None
+              for network in data.values():
+                  if isinstance(network, dict) and ACC in network:
+                      return network[ACC]['address']
+              return None
+
+
+          def wait_for_funds(me, need, have):
+              ask = f'Send {ASK} STRK on Starknet Sepolia to {me}'
+              annotate('warning', 'Fund the deployer', ask)
+              summary(['## Fund the deployer', '', ask + '.', ''])
+              deadline, next_note = time.time() + WAIT, 0
+              while have < need:
+                  if time.time() > deadline:
+                      raise Failure(f'The deployer {me} has {strk(have)} STRK and needs {strk(need)}. '
+                                    f'{ask}, then re-run this workflow.')
+                  if time.time() >= next_note:
+                      log(f'FUND THE DEPLOYER: {ask}. It has {strk(have)} STRK and needs {strk(need)}.')
+                      next_note = time.time() + 120
+                  time.sleep(20)
+                  have = bal(STRK, me)
+              log(f'deployer funded: {strk(have)} STRK')
+
+
+          def block_of(tx):
+              receipt, error = rpc('starknet_getTransactionReceipt', tx)
+              if receipt is None or 'block_number' not in receipt:
+                  raise Failure(f'no block for {tx}: {error}')
+              return receipt['block_number']
+
+
+          def deploy_and_seed(c):
+              # 1. Deployer account. Until the deploy is done its key file stays in the Actions cache, so a
+              # re-run reuses the same account.
+              me = account_address()
+              if me is None:
+                  me = sncast('account', 'create', '--url', RPC, '--name', ACC, want='address', account=False)['address']
+              out['deployer'] = me
+              save()
+              done = out['done']
+              sy = out['contracts'].get('SY')
+              deposited = 'seed' in done or 'deposit' in done or bool(sy and is_deployed(sy) and bal(sy, me))
+              need = 0 if 'router test' in done else FEES + SMOKE + (0 if deposited else SEED)
+              have = bal(STRK, me)
+              log(f'deployer {me}: {strk(have)} STRK, needs {strk(need)}')
+              if have < need:
+                  wait_for_funds(me, need, have)
+              if not is_deployed(me):
+                  sncast('account', 'deploy', '--url', RPC, '--name', ACC, want='transaction_hash', tx=True, account=False)
+
+              # 2. Classes and contracts. Constructor arguments match the README.
+              for name in ('PT', 'SY', 'YT', 'Market', 'Router', 'OfferBoard'):
+                  if name not in out['classes']:
+                      declare(name)
+              sy = deploy('SY', f'"SY xSTRK", "SY-xSTRK", {XSTRK}, {OWNER}, 100000000000000000000000')
+              yt = deploy('YT', '"YT xSTRK 30JUN2027", "YT-xSTRK-30JUN2027", "PT xSTRK 30JUN2027", "PT-xSTRK-30JUN2027", '
+                                f'{out["classes"]["PT"]}, {sy}, 1814313600, {OWNER}, 50000000000000000, {OWNER}')
+              pt = addr(call(yt, 'pt')[0])
+              out['contracts']['PT'] = pt
+              save()
+              market = deploy('Market', f'"Veil LP xSTRK 30JUN2027", "VLP-xSTRK-30JUN2027", {pt}, 40000000000000000000, '
+                                        f'1034000000000000000, 2000000000000000, 50, {OWNER}, {OWNER}')
+              out['market_block'] = block_of(out['transactions']['deploy Market'])
+              save()
+              router = deploy('Router', market)
+              board = deploy('OfferBoard', pt)
+
+              # 3. Seed the pool 50/50. The deployer pays; the LP tokens and the YT go to the owner.
+              if read_u256(call(market, 'read_state'), 4) == 0:
+                  sy_bal, pt_bal = bal(sy, me), bal(pt, me)
+                  if sy_bal == 0 and pt_bal == 0:
+                      invoke('approve STRK for SY', STRK, 'approve', sy, *u256(SEED))
+                      invoke('deposit STRK into SY', sy, 'deposit', me, STRK, *u256(SEED), *u256(0))
+                      mark('deposit')
+                      sy_bal = bal(sy, me)
+                  if pt_bal == 0:
+                      half = sy_bal // 2
+                      invoke('approve SY for YT', sy, 'approve', yt, *u256(half))
+                      invoke('mint PT and YT', yt, 'mint_py', me, OWNER, *u256(half))
+                  sy_bal, pt_bal = bal(sy, me), bal(pt, me)
+                  invoke('approve SY for Market', sy, 'approve', market, *u256(sy_bal))
+                  invoke('approve PT for Market', pt, 'approve', market, *u256(pt_bal))
+                  invoke('add liquidity', market, 'add_liquidity', OWNER, *u256(sy_bal), *u256(pt_bal), *u256(0))
+              mark('seed')
+
+              # 4. Router test: 2 STRK for exactly 1 PT. What the pool does not need comes back as xSTRK.
+              if 'router test' not in out['done']:
+                  pt0, x0 = bal(pt, me), bal(XSTRK, me)
+                  invoke('approve STRK for Router', STRK, 'approve', router, *u256(SMOKE))
+                  invoke('router buy_pt', router, 'buy_pt', me, STRK, *u256(SMOKE), *u256(ONE))
+                  c['router_pt_received'] = bal(pt, me) - pt0
+                  c['router_xstrk_refund'] = bal(XSTRK, me) - x0
+                  mark('router test')
+              return me, sy, yt, pt, market, router, board
+
+
+          def run():
+              c = out['checks']
+
+              # 0. The node is on Sepolia and xSTRK is backed by STRK.
+              chain, _ = rpc('starknet_chainId')
+              spec, _ = rpc('starknet_specVersion')
+              log(f'RPC {RPC}: chain {chain}, spec {spec}')
+              if chain is None or int(chain, 16) != SN_SEPOLIA:
+                  raise Failure(f'{RPC} is not Starknet Sepolia (chain {chain})')
+              if call(XSTRK, 'asset')[0] != int(STRK, 16):
+                  raise Failure('xSTRK asset() is not STRK')
+              c['strk_per_xstrk'] = read_u256(call(XSTRK, 'convert_to_assets', *u256(ONE))) / ONE
+
+              if 'fund owner' in out['done']:
+                  log('This deploy is already done. Checking it again.')
+                  me = out['deployer']
+                  names = ('SY', 'YT', 'PT', 'Market', 'Router', 'OfferBoard')
+                  sy, yt, pt, market, router, board = (out['contracts'][k] for k in names)
+              else:
+                  me, sy, yt, pt, market, router, board = deploy_and_seed(c)
+
+              # 5. Checks.
+              state = call(market, 'read_state')
+              c['pool'] = {'total_pt': read_u256(state, 0), 'total_sy': read_u256(state, 2), 'total_lp': read_u256(state, 4),
+                           'last_ln_implied_rate': read_u256(state, 6), 'expiry': state[14]}
+              c['fixed_rate'] = round(2.718281828459045 ** (c['pool']['last_ln_implied_rate'] / ONE) - 1, 5)
+              c['is_paused'] = call(market, 'is_paused')[0]
+              c['preview_buy_1_pt_sy'] = read_u256(call(market, 'preview_buy_pt', *u256(ONE)))
+              c['sy_exchange_rate'] = read_u256(call(sy, 'exchange_rate'))
+              c['sy_supply_cap'] = read_u256(call(sy, 'supply_cap'))
+              c['sy_total_supply'] = read_u256(call(sy, 'total_supply'))
+              c['yt_py_index_stored'] = read_u256(call(yt, 'py_index_stored'))
+              c['yt_expiry'] = call(yt, 'expiry')[0]
+              c['router_left_sy'] = bal(sy, router)
+              c['board_offer_count'] = call(board, 'offer_count')[0]
+              c['owner_lp'] = bal(market, OWNER)
+              c['owner_yt'] = bal(yt, OWNER)
+              wiring = {
+                  'market pt': (call(market, 'pt')[0], pt), 'market sy': (call(market, 'sy')[0], sy),
+                  'market yt': (call(market, 'yt')[0], yt), 'router market': (call(router, 'market')[0], market),
+                  'board pt': (call(board, 'pt')[0], pt), 'board strk': (call(board, 'strk')[0], STRK),
+                  'sy yield token': (call(sy, 'yield_token')[0], XSTRK),
+                  'yt treasury': (call(yt, 'treasury')[0], OWNER),
+                  'market treasury': (call(market, 'treasury')[0], OWNER),
+              }
+              for name, address in (('sy', sy), ('yt', yt), ('market', market)):
+                  wiring[f'{name} owner'] = (call(address, 'owner')[0], OWNER)
+                  wiring[f'{name} pending owner'] = (call(address, 'pending_owner')[0], '0x0')
+              for name, address in (('sy', sy), ('market', market)):
+                  wiring[f'{name} guardian'] = (call(address, 'guardian')[0], '0x0')
+              problems = [f'{k} does not match' for k, (got, want) in wiring.items() if got != int(want, 16)]
+              if c['is_paused']:
+                  problems.append('the pool is paused')
+              if c.get('router_pt_received') != ONE:
+                  problems.append('the router did not deliver exactly 1 PT')
+              if c['router_left_sy']:
+                  problems.append('the router kept SY')
+              if not c['owner_lp'] or not c['owner_yt']:
+                  problems.append('the owner did not get LP and YT')
+              if not 0.04 < c['fixed_rate'] < 0.10:
+                  problems.append(f"the fixed rate is {c['fixed_rate']:.2%}")
+              out['problems'] = problems
+              save()
+              if problems:
+                  raise Failure('Checks failed: ' + '; '.join(problems))
+
+              # 6. What the deployer has left goes back to the owner's wallet.
+              if 'fund owner' not in out['done']:
+                  left = bal(STRK, me) - 3 * ONE
+                  if left > ONE:
+                      try:
+                          invoke('send leftover STRK to owner', STRK, 'transfer', OWNER, *u256(left))
+                      except Failure as e:
+                          out['owner_transfer'] = str(e)
+                  mark('fund owner')
+              c['owner_strk'] = bal(STRK, OWNER)
+              save()
+
+              link = lambda kind, h: f'[`{h}`]({EXPLORER}/{kind}/{h})'
+              lines = ['## Veil on Sepolia', '',
+                       f"Fixed rate {c['fixed_rate']:.2%}. Pool {strk(c['pool']['total_pt'])} PT and "
+                       f"{strk(c['pool']['total_sy'])} SY. Owner wallet: {strk(c['owner_lp'])} LP, {strk(c['owner_yt'])} YT, "
+                       f"{strk(c['owner_strk'])} STRK. All checks passed.", '',
+                       '| Contract | Address |', '|---|---|']
+              lines += [f'| {k} | {link("contract", v)} |' for k, v in out['contracts'].items()]
+              lines += [f'| Deployer | {link("contract", me)} |', '', '`app/src/config.ts`:', '', '```ts',
+                        f"export const YT_ADDRESS = '{yt}';", f"export const MARKET_ADDRESS = '{market}';",
+                        f"export const ROUTER_ADDRESS = '{router}';", f"export const BOARD_ADDRESS = '{board}';",
+                        f"export const POOL_START_BLOCK = {out.get('market_block')};", '```', '',
+                        '<details><summary>Transactions</summary>', '']
+              lines += [f'- {k}: {link("tx", v)}' for k, v in out['transactions'].items() if v]
+              lines += ['', '</details>']
+              summary(lines)
+              report()
+
+
+          try:
+              run()
+          except Exception as e:
+              save()
+              reason = str(e) if isinstance(e, Failure) else f'{type(e).__name__}: {e}'
+              detail = (getattr(e, 'output', '') or '').strip()
+              if detail:
+                  reason += '\n\nLast output from the command:\n' + detail[-1500:]
+              summary(['## Veil deploy stopped', '', reason, '',
+                       'Re-run this workflow to continue from where it stopped.' if out.get('deployer') else ''])
+              annotate('error', 'Veil deploy stopped', reason)
+              report()
+              if isinstance(e, Failure):
+                  raise SystemExit(1)
+              raise
+
+      - name: Drop the deployer key
+        if: steps.deploy.outcome == 'success'
+        run: rm -rf ~/.starknet_accounts
+
+      - name: Delete earlier deploy state, which holds the key
+        if: steps.deploy.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for id in $(gh cache list --key veil-sepolia-2- --limit 100 --json id --jq '.[].id'); do
+            gh cache delete "$id"
+          done
+
+      - name: Save deploy state
+        if: always() && steps.deploy.outcome != 'skipped'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.starknet_accounts
+            contracts/deployment.json
+          key: veil-sepolia-2-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Keep the record
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deployment
+          path: contracts/deployment.json
+          if-no-files-found: ignore

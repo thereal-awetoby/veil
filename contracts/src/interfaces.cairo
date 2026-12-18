@@ -46,7 +46,12 @@ pub trait ISY<TState> {
     fn yield_token(self: @TState) -> ContractAddress;
     fn asset(self: @TState) -> ContractAddress;
     fn supply_cap(self: @TState) -> u256;
+    /// The owner can set any cap. The guardian can only lower it.
     fn set_supply_cap(ref self: TState, supply_cap: u256);
+    /// Can lower the supply cap but not raise it. Zero when there is none.
+    fn guardian(self: @TState) -> ContractAddress;
+    /// Owner only. Zero removes the guardian.
+    fn set_guardian(ref self: TState, guardian: ContractAddress);
 }
 
 #[starknet::interface]
@@ -146,8 +151,23 @@ pub trait IMarket<TState> {
     fn set_treasury(ref self: TState, treasury: ContractAddress);
     /// True while swaps and new liquidity are paused. Removing liquidity always works.
     fn is_paused(self: @TState) -> bool;
-    /// Owner only.
+    /// The owner can pause and unpause. The guardian can only pause.
     fn set_paused(ref self: TState, paused: bool);
+    /// Can pause but not unpause. Zero when there is none.
+    fn guardian(self: @TState) -> ContractAddress;
+    /// Owner only. Zero removes the guardian.
+    fn set_guardian(ref self: TState, guardian: ContractAddress);
+}
+
+/// Two-step ownership, as embedded by SY, YT and Market from OpenZeppelin's Ownable.
+/// transfer_ownership only proposes a new owner, who takes over by calling accept_ownership.
+#[starknet::interface]
+pub trait IOwnableTwoStep<TState> {
+    fn owner(self: @TState) -> ContractAddress;
+    fn pending_owner(self: @TState) -> ContractAddress;
+    fn accept_ownership(ref self: TState);
+    fn transfer_ownership(ref self: TState, new_owner: ContractAddress);
+    fn renounce_ownership(ref self: TState);
 }
 
 /// Called by the market on the swap caller between paying out and collecting.

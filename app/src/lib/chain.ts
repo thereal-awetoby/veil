@@ -114,16 +114,37 @@ export async function loadMarketState(m: Market): Promise<MarketState> {
   };
 }
 
-/** The owner of each contract: the wallet that can pause the pool and change the cap and the fee. */
-export type Owners = { sy: string; yt: string; pool: string | null };
+/**
+ * The owner of each contract, the wallet that can pause the pool and change the cap and the fee,
+ * and the treasuries that receive the fee on yield (YT) and part of each swap fee (pool).
+ */
+export type Owners = { sy: string; yt: string; pool: string | null; ytTreasury: string; poolTreasury: string | null };
 
 export async function loadOwners(m: Market): Promise<Owners> {
-  const [sy, yt, pool] = await Promise.all([
+  const [sy, yt, pool, ytTreasury, poolTreasury] = await Promise.all([
     read(m.sy, 'owner'),
     read(m.yt, 'owner'),
     m.pool ? read(m.pool, 'owner') : Promise.resolve(null),
+    read(m.yt, 'treasury'),
+    m.pool ? read(m.pool, 'treasury') : Promise.resolve(null),
   ]);
-  return { sy: readAddress(sy), yt: readAddress(yt), pool: pool ? readAddress(pool) : null };
+  return {
+    sy: readAddress(sy),
+    yt: readAddress(yt),
+    pool: pool ? readAddress(pool) : null,
+    ytTreasury: readAddress(ytTreasury),
+    poolTreasury: poolTreasury ? readAddress(poolTreasury) : null,
+  };
+}
+
+/** SY the YT contract holds for the treasury: yield on PT left unredeemed after maturity. */
+export async function loadTreasuryInterest(m: Market): Promise<bigint> {
+  return readU256(await read(m.yt, 'treasury_interest'));
+}
+
+/** Anyone can call this after maturity; the SY goes to the treasury. */
+export function redeemTreasuryInterestCalls(yt: string): Call[] {
+  return [{ contractAddress: yt, entrypoint: 'redeem_treasury_interest', calldata: [] }];
 }
 
 /** Owner only. Pausing stops swaps and new liquidity; withdrawing liquidity keeps working. */
@@ -337,6 +358,17 @@ async function blockNear(latest: { block: number; time: number }, target: number
     time = await blockTime(block);
   }
   return { block, time };
+}
+
+/** How much the xSTRK rate grew from the first point to the last, and that pace over a year. */
+export function rateGrowth(points: RatePoint[]): { total: number; yearly: number } | null {
+  if (points.length < 2) return null;
+  const first = points[0];
+  const last = points[points.length - 1];
+  const seconds = last.time - first.time;
+  if (seconds <= 0) return null;
+  const ratio = Number((last.rate * 1_000_000_000n) / first.rate) / 1e9;
+  return { total: ratio - 1, yearly: Math.pow(ratio, (365 * 86400) / seconds) - 1 };
 }
 
 /** The xSTRK rate over the last `days`, read at `points` evenly spaced blocks. */
