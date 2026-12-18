@@ -8,8 +8,8 @@ use contracts::interfaces::{
 use contracts::market_math::{exp, ln};
 use contracts::math::ONE;
 use snforge_std::{
-    ContractClassTrait, DeclareResultTrait, declare, start_cheat_caller_address,
-    stop_cheat_caller_address,
+    CheatSpan, ContractClassTrait, DeclareResultTrait, cheat_caller_address, declare,
+    start_cheat_caller_address, stop_cheat_caller_address,
 };
 use starknet::ContractAddress;
 use super::utils::{
@@ -206,6 +206,12 @@ fn swap_sy_for_exact_pt_directly() {
     assert_eq!(balance(s.pt, bob()), e18(10));
 }
 
+/// Fakes the caller for the next call into `target` only. The market's flash-swap callback
+/// into the router then still comes from the market.
+fn cheat_caller_once(target: ContractAddress, caller: ContractAddress) {
+    cheat_caller_address(target, caller, CheatSpan::TargetCalls(1));
+}
+
 /// Carol spends 2 xSTRK on YT, then sells it all back.
 #[test]
 fn buy_and_sell_yt() {
@@ -214,10 +220,9 @@ fn buy_and_sell_yt() {
     let yt_out: u256 = 113661873153543365836;
     give_xstrk(s, carol(), e18(2));
     approve(s.vault, carol(), p.router, e18(2));
-    start_cheat_caller_address(p.router, carol());
+    cheat_caller_once(p.router, carol());
     let minted = IRouterDispatcher { contract_address: p.router }
         .buy_yt(carol(), s.vault, e18(2), yt_out);
-    stop_cheat_caller_address(p.router);
 
     assert(minted >= yt_out, 'YT minted');
     assert_eq!(balance(s.yt, carol()), minted);
@@ -231,9 +236,8 @@ fn buy_and_sell_yt() {
 
     let refund = balance(s.vault, carol());
     approve(s.yt, carol(), p.router, minted);
-    start_cheat_caller_address(p.router, carol());
+    cheat_caller_once(p.router, carol());
     let out = IRouterDispatcher { contract_address: p.router }.sell_yt(carol(), minted, 0);
-    stop_cheat_caller_address(p.router);
     assert(close(out, 1733429396966461987, 100000), 'sell YT out');
     assert_eq!(balance(s.yt, carol()), 0);
     assert_eq!(balance(s.vault, carol()), refund + out);
@@ -248,10 +252,9 @@ fn buy_yt_reverts_when_budget_is_short() {
     let s = p.s;
     give_xstrk(s, carol(), e18(1));
     approve(s.vault, carol(), p.router, e18(1));
-    start_cheat_caller_address(p.router, carol());
+    cheat_caller_once(p.router, carol());
     let result = IRouterSafeDispatcher { contract_address: p.router }
         .buy_yt(carol(), s.vault, e18(1), 113661873153543365836);
-    stop_cheat_caller_address(p.router);
     assert_error(result, 'Router: not enough SY');
 }
 
