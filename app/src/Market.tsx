@@ -11,7 +11,7 @@ import {
   useSpend,
   type ActionProps,
 } from './Actions';
-import { EXPLORER_URL, SIMULATED_APY, SLIPPAGE_BPS } from './config';
+import { BOARD_ADDRESS, EXPLORER_URL, SIMULATED_APY, SLIPPAGE_BPS } from './config';
 import {
   impliedApy,
   less,
@@ -211,6 +211,8 @@ export function Market(p: ActionProps) {
               <ContractLink name="PT" address={market.pt} />
               <ContractLink name="YT" address={market.yt} />
               {market.pool && <ContractLink name="Pool" address={market.pool} />}
+              {market.router && <ContractLink name="Router" address={market.router} />}
+              {BOARD_ADDRESS && <ContractLink name="Offer board" address={BOARD_ADDRESS} />}
             </span>
           </Fact>
         </dl>

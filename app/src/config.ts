@@ -6,6 +6,8 @@ export const YT_ADDRESS: string = '0x043cfebe7f3f76f7ccdcd0c4955607a63f5bb359976
 /** PT/SY pool (Market) and its Router. Empty shows a simulated rate. */
 export const MARKET_ADDRESS: string = '0x005fd95ac83714140a4b02fef923363dc5d3d2667c881d773021375e73c42da1';
 export const ROUTER_ADDRESS: string = '0x00b5eae5bd3c89f9e64c8f6939316edcb93d13718b83ebd6770cdadac42a79df';
+/** Block the pool was deployed in. Its trades are read from here on. */
+export const POOL_START_BLOCK = 19824684;
 
 /** Offer board for fixed-price PT. Leave empty to hide offers. */
 export const BOARD_ADDRESS: string = '0x0140f1db400596fa99d7841b65b15bb4555d6aa0958a073153c17e31543f0147';

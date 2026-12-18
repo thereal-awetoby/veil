@@ -4,6 +4,21 @@ Veil gives a fixed STRK rate on Endur's xSTRK, on Starknet. You can use it from 
 
 Testnet only. The contracts are not audited.
 
+## On Sepolia
+
+The app runs at https://awetoby.asgaya.org/veil/. The market matures on 30 June 2027.
+
+| Contract | Address |
+|---|---|
+| YT | [`0x043cfebe7f3f76f7ccdcd0c4955607a63f5bb359976a4660b7b8186533b6db59`](https://sepolia.voyager.online/contract/0x043cfebe7f3f76f7ccdcd0c4955607a63f5bb359976a4660b7b8186533b6db59) |
+| PT | [`0x0293d86a8051903a0ad51766a78b33a6c521856e659cdda0cb8fe9b1fa735820`](https://sepolia.voyager.online/contract/0x0293d86a8051903a0ad51766a78b33a6c521856e659cdda0cb8fe9b1fa735820) |
+| SY | [`0x054fe5d9ca9198fb4bcc29f7027a0c09cedf2be437a924cd9c5bdcaf45295dc0`](https://sepolia.voyager.online/contract/0x054fe5d9ca9198fb4bcc29f7027a0c09cedf2be437a924cd9c5bdcaf45295dc0) |
+| Market (pool) | [`0x005fd95ac83714140a4b02fef923363dc5d3d2667c881d773021375e73c42da1`](https://sepolia.voyager.online/contract/0x005fd95ac83714140a4b02fef923363dc5d3d2667c881d773021375e73c42da1) |
+| Router | [`0x00b5eae5bd3c89f9e64c8f6939316edcb93d13718b83ebd6770cdadac42a79df`](https://sepolia.voyager.online/contract/0x00b5eae5bd3c89f9e64c8f6939316edcb93d13718b83ebd6770cdadac42a79df) |
+| OfferBoard | [`0x0140f1db400596fa99d7841b65b15bb4555d6aa0958a073153c17e31543f0147`](https://sepolia.voyager.online/contract/0x0140f1db400596fa99d7841b65b15bb4555d6aa0958a073153c17e31543f0147) |
+
+Deployed on 18 December 2026 over Endur's Sepolia xSTRK, and seeded with 50 STRK at a 6.3% fixed rate. The owner and treasury is `0x01c24c047ab832c9ede0585a0f410d85f575bcf63ca2b1c3dd0718c285bc80fe`.
+
 ## How it works
 
 - **SY** wraps xSTRK 1:1, or stakes STRK into xSTRK first. It redeems to xSTRK only, since Endur pays out STRK through a withdrawal queue.
@@ -33,6 +48,8 @@ snforge test
 ```
 
 ### Deploy on Sepolia
+
+Fees are mostly for declaring the six classes. In December 2026 the whole deploy cost about 110 STRK in fees, on top of the STRK that seeds the pool. The Starknet faucet gives 100 STRK a day to each address, or 3,000 STRK a request after signing in with GitHub.
 
 Run these in order. `<YOU>` is your account address. Each `deploy` prints the contract address that a later step needs.
 
@@ -102,6 +119,7 @@ Set the deployed addresses in `app/src/config.ts`:
 - `YT_ADDRESS`: required. SY, PT, xSTRK and STRK are read from it.
 - `MARKET_ADDRESS` and `ROUTER_ADDRESS`: turn on the pool. Leave them empty to show a simulated rate, with Lock splitting deposits into PT and YT.
 - `BOARD_ADDRESS`: turns on PT offers.
+- `POOL_START_BLOCK`: the block the pool was deployed in. The Market tab reads trades from there on.
 
 `DAPP_NAME` picks each user's shadow account. Do not change it once people use private mode.
 

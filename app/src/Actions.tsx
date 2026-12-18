@@ -6,8 +6,10 @@ import {
   less,
   lockedApy,
   ptForSy,
+  quoteBuyPt,
   quoteSellPt,
   quoteSellYt,
+  ytCost,
   ytForSy,
   type PoolState,
 } from './lib/amm';
@@ -240,22 +242,39 @@ function LockForm(p: ActionProps) {
   const at = now();
 
   // With a pool: buy PT outright. Without: split into PT + YT and show a simulated rate.
-  const quote = useMemo(() => {
+  const fill = useMemo(() => {
     if (!pool || spend.sy === 0n) return null;
     try {
-      return less(ptForSy(pool, state.index, now(), spend.sy), SLIPPAGE_BPS.buyPt);
+      const pt = ptForSy(pool, state.index, now(), spend.sy);
+      return { pt, used: quoteBuyPt(pool, state.index, now(), pt) };
     } catch {
       return null;
     }
   }, [pool, state.index, spend.sy]);
+  // The pool stops selling PT near its limit. Past that, most of the deposit would come back.
+  const capped = fill !== null && fill.pt > 0n && fill.used * 1000n < spend.sy * 999n;
+  const quote = fill && !capped ? less(fill.pt, SLIPPAGE_BPS.buyPt) : null;
+  // What a very small lock gets: the pool rate after fees, before a trade moves it.
+  const smallRate = useMemo(() => {
+    if (!pool) return null;
+    try {
+      const sy = ONE / 1000n;
+      return lockedApy((sy * state.rate) / ONE, ptForSy(pool, state.index, now(), sy), market.expiry, now());
+    } catch {
+      return null;
+    }
+  }, [pool, state.index, state.rate, market.expiry]);
+
+  const lockRate = quote ? lockedApy(spend.strkValue, quote, market.expiry, at) : null;
+  // Near its limit the pool sells PT for about 1 STRK, which locks nothing.
+  const fits = quote !== null && lockRate !== null && lockRate > 0;
 
   const pySplit = pyFromSy(spend.sy, state.index);
-  const due = live ? (quote ?? 0n) : simulatedDue(pySplit, market.expiry, state.feeRate);
-  const rate = live
-    ? quote
-      ? lockedApy(spend.strkValue, quote, market.expiry, at)
-      : null
-    : SIMULATED_APY;
+  const due = live ? (fits ? quote : 0n) : simulatedDue(pySplit, market.expiry, state.feeRate);
+  const rate = live ? (fits ? lockRate : null) : SIMULATED_APY;
+  const poolApy = pool ? impliedApy(pool) : null;
+  // The same trade's rate without the slippage margin, to compare with `smallRate`.
+  const tradeRate = fill && fits ? lockedApy(spend.strkValue, fill.pt, market.expiry, at) : null;
 
   let problem: string | null = null;
   if (state.expired) problem = 'This market has matured. Locking is closed.';
@@ -263,8 +282,9 @@ function LockForm(p: ActionProps) {
   else if (spend.amount !== null && spend.amount > 0n) {
     if (spend.over) problem = `More than your ${spend.source.where.toLowerCase()} holds.`;
     else if (spend.sy > state.capLeft) problem = `Over the deposit cap. ${formatUnits(state.capLeft, 2)} xSTRK left.`;
-    else if (live && quote === null) problem = 'Too large for the pool right now.';
+    else if (live && !fits) problem = 'Too large for the pool right now.';
   }
+  const moved = problem === null && tradeRate !== null && smallRate !== null && smallRate - tradeRate > 0.005;
   const ready = p.canSign && !!p.holder && spend.amount !== null && spend.amount > 0n && problem === null;
 
   async function submit() {
@@ -303,14 +323,17 @@ function LockForm(p: ActionProps) {
         </div>
       </div>
       <dl className="facts">
-        <Fact term="Fixed rate">{rate === null ? 'Enter an amount' : `${formatRate(rate)} a year`}</Fact>
-        {pool ? (
-          <Fact term="Pool rate, before fees and size">{formatRate(impliedApy(pool))} a year</Fact>
+        <Fact term="Fixed rate">
+          {rate !== null ? `${formatRate(rate)} a year` : spend.amount !== null && spend.amount > 0n ? '–' : 'Enter an amount'}
+        </Fact>
+        {poolApy !== null ? (
+          <Fact term="Pool rate, before fees and size">{formatRate(poolApy)} a year</Fact>
         ) : (
           <Fact term="Fee on yield">{formatPercent(state.feeRate)}</Fact>
         )}
       </dl>
       {problem && <p className="problem">{problem}</p>}
+      {moved && <p className="hint">This amount moves the pool's rate. Smaller amounts lock closer to the pool rate.</p>}
       {FAUCET_URL && mode === 'public' && p.canSign && p.held && p.held.strk === 0n && p.held.xstrk === 0n && (
         <p className="hint">
           This wallet has no {NETWORK_NAME} STRK.{' '}
@@ -364,14 +387,18 @@ function TradeForm(p: ActionProps & { pool: PoolState }) {
 function BuyYt(p: ActionProps & { pool: PoolState }) {
   const { market, state, pool } = p;
   const spend = useSpend(p);
-  const quote = useMemo(() => {
+  const fill = useMemo(() => {
     if (spend.sy === 0n) return null;
     try {
-      return less(ytForSy(pool, state.index, now(), spend.sy), SLIPPAGE_BPS.buyYt);
+      const yt = ytForSy(pool, state.index, now(), spend.sy);
+      return { yt, used: ytCost(pool, state.index, now(), yt) };
     } catch {
       return null;
     }
   }, [pool, state.index, spend.sy]);
+  // Each YT bought sells a PT into the pool, which stops buying near its limit.
+  const capped = fill !== null && fill.yt > 0n && fill.used * 1000n < spend.sy * 999n;
+  const quote = fill && !capped ? less(fill.yt, SLIPPAGE_BPS.buyYt) : null;
   const apy = impliedApy(pool);
 
   let problem: string | null = null;
