@@ -85,6 +85,9 @@ export type MarketState = {
   feeRate: bigint;
   /** SY that can still be minted under the cap. */
   capLeft: bigint;
+  /** The deposit cap and the SY minted so far. 1 SY is 1 xSTRK. */
+  cap: bigint;
+  supply: bigint;
 };
 
 export async function loadMarketState(m: Market): Promise<MarketState> {
@@ -106,7 +109,36 @@ export async function loadMarketState(m: Market): Promise<MarketState> {
     expired: BigInt(expired[0]) !== 0n,
     feeRate: readU256(feeRate),
     capLeft: c > t ? c - t : 0n,
+    cap: c,
+    supply: t,
   };
+}
+
+/** The owner of each contract: the wallet that can pause the pool and change the cap and the fee. */
+export type Owners = { sy: string; yt: string; pool: string | null };
+
+export async function loadOwners(m: Market): Promise<Owners> {
+  const [sy, yt, pool] = await Promise.all([
+    read(m.sy, 'owner'),
+    read(m.yt, 'owner'),
+    m.pool ? read(m.pool, 'owner') : Promise.resolve(null),
+  ]);
+  return { sy: readAddress(sy), yt: readAddress(yt), pool: pool ? readAddress(pool) : null };
+}
+
+/** Owner only. Pausing stops swaps and new liquidity; withdrawing liquidity keeps working. */
+export function setPausedCalls(pool: string, paused: boolean): Call[] {
+  return [{ contractAddress: pool, entrypoint: 'set_paused', calldata: [paused ? '0x1' : '0x0'] }];
+}
+
+/** Owner only. A cap at or below the SY supply stops new deposits. */
+export function setSupplyCapCalls(sy: string, cap: bigint): Call[] {
+  return [{ contractAddress: sy, entrypoint: 'set_supply_cap', calldata: u256(cap) }];
+}
+
+/** Owner only. Share of YT yield kept for the treasury, 18 decimals, at most 20%. */
+export function setFeeRateCalls(yt: string, rate: bigint): Call[] {
+  return [{ contractAddress: yt, entrypoint: 'set_interest_fee_rate', calldata: u256(rate) }];
 }
 
 export type Balances = {
