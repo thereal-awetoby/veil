@@ -1,14 +1,14 @@
 export const APP_NAME = 'Veil';
 
-/** The market's YT contract. SY, PT, xSTRK and STRK are read from it. Set after deploying. */
-export const YT_ADDRESS = '';
+/** The market's YT contract. SY, PT, xSTRK and STRK are read from it. */
+export const YT_ADDRESS: string = '0x043cfebe7f3f76f7ccdcd0c4955607a63f5bb359976a4660b7b8186533b6db59';
 
-/** PT/SY pool (Market) and its Router. Leave empty until both are deployed and seeded. */
-export const MARKET_ADDRESS = '';
-export const ROUTER_ADDRESS = '';
+/** PT/SY pool (Market) and its Router. Empty shows a simulated rate. */
+export const MARKET_ADDRESS: string = '0x005fd95ac83714140a4b02fef923363dc5d3d2667c881d773021375e73c42da1';
+export const ROUTER_ADDRESS: string = '0x00b5eae5bd3c89f9e64c8f6939316edcb93d13718b83ebd6770cdadac42a79df';
 
 /** Offer board for fixed-price PT. Leave empty to hide offers. */
-export const BOARD_ADDRESS = '';
+export const BOARD_ADDRESS: string = '0x0140f1db400596fa99d7841b65b15bb4555d6aa0958a073153c17e31543f0147';
 
 /**
  * Slippage limits in basis points. Buying PT or YT asks for this much less than the quote, and
