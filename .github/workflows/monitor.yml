@@ -1,0 +1,135 @@
+# Reads the Sepolia market every hour and fails when something needs the owner.
+# A failed run is the alert: GitHub notifies the person who last changed this schedule.
+name: Monitor the Sepolia market
+
+on:
+  schedule:
+    # Every hour, at 17 minutes past.
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      RPC_URL: https://starknet-sepolia-rpc.publicnode.com
+      SY: '0x054fe5d9ca9198fb4bcc29f7027a0c09cedf2be437a924cd9c5bdcaf45295dc0'
+      YT: '0x043cfebe7f3f76f7ccdcd0c4955607a63f5bb359976a4660b7b8186533b6db59'
+      MARKET: '0x005fd95ac83714140a4b02fef923363dc5d3d2667c881d773021375e73c42da1'
+      OWNER: '0x01c24c047ab832c9ede0585a0f410d85f575bcf63ca2b1c3dd0718c285bc80fe'
+      TREASURY: '0x01c24c047ab832c9ede0585a0f410d85f575bcf63ca2b1c3dd0718c285bc80fe'
+      # Set to 'true' while the pool is paused on purpose.
+      EXPECT_PAUSED: 'false'
+    steps:
+      - name: Read the contracts and check them
+        run: |
+          node --input-type=module <<'SCRIPT'
+          import { appendFileSync } from 'node:fs';
+          const env = process.env;
+          // Starknet selectors: starknet_keccak of each function name.
+          const SELECTOR = {
+            is_paused: '0x238d7ea31550fece8f0a8a601e3ae1a7c59cb3b6cc976ceb721e31ebd9c36f9',
+            read_state: '0x17494c2b130d2e80c3cbf079799ec16d81f9ee5afe46502824bd7d1c8820032',
+            exchange_rate: '0x2e582660b7a8b2ac997f578416cc9217109e739085cb8b8cf675828d3c219c',
+            py_index_stored: '0x1982cd28c8b693167ee0e4b18e7d7c2f952f4b0d52c543e239a22020f9354da',
+            supply_cap: '0x12317039a60c8db198fef0e84a52dd84502cdf62c4e14db25329ea287d45959',
+            total_supply: '0x1557182e4359a1f0c6301278e8f5b35a776ab58d39892581e357578fb287836',
+            owner: '0x2016836a56b71f0d02689e69e326f4f4c1b9057164ef592671cf0d37c8040c0',
+            treasury: '0x3d818ad4dd6f1ff9338c2bb62480241424dd9a65f9f3284101a01cd099ad8ac',
+            expiry: '0x2a2ba0a158b94b319cb00d5014e396e76c34dd51236251071035e43bc399e8',
+          };
+          const ONE = 10n ** 18n;
+
+          async function call(contract, name) {
+            for (let attempt = 1; ; attempt++) {
+              try {
+                const res = await fetch(env.RPC_URL, {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({
+                    jsonrpc: '2.0',
+                    id: 1,
+                    method: 'starknet_call',
+                    params: { request: { contract_address: contract, entry_point_selector: SELECTOR[name], calldata: [] }, block_id: 'latest' },
+                  }),
+                });
+                const body = await res.json();
+                if (body.error) throw new Error(`${name}: ${JSON.stringify(body.error)}`);
+                return body.result.map((v) => BigInt(v));
+              } catch (e) {
+                if (attempt >= 3) throw e;
+                await new Promise((r) => setTimeout(r, 3000 * attempt));
+              }
+            }
+          }
+          const u256 = (r, i = 0) => r[i] + (r[i + 1] << 128n);
+          const address = (r) => '0x' + r[0].toString(16).padStart(64, '0');
+          const padded = (a) => '0x' + BigInt(a).toString(16).padStart(64, '0');
+          const decimal = (v, digits) => (Number((v * 10n ** BigInt(digits)) / ONE) / 10 ** digits).toFixed(digits);
+
+          const rows = [];
+          const problems = [];
+          const check = (name, value, ok, why) => {
+            rows.push(`| ${ok ? 'OK' : 'ALERT'} | ${name} | ${value} |`);
+            if (!ok) problems.push(`${name}: ${why}`);
+          };
+
+          try {
+            const [paused, state, rate, stored, cap, supply, expiry] = await Promise.all([
+              call(env.MARKET, 'is_paused'),
+              call(env.MARKET, 'read_state'),
+              call(env.SY, 'exchange_rate'),
+              call(env.YT, 'py_index_stored'),
+              call(env.SY, 'supply_cap'),
+              call(env.SY, 'total_supply'),
+              call(env.YT, 'expiry'),
+            ]);
+            const owners = await Promise.all([
+              call(env.SY, 'owner'),
+              call(env.YT, 'owner'),
+              call(env.MARKET, 'owner'),
+              call(env.YT, 'treasury'),
+              call(env.MARKET, 'treasury'),
+            ]);
+
+            const isPaused = paused[0] !== 0n;
+            const expectPaused = env.EXPECT_PAUSED === 'true';
+            check('Pool', isPaused ? 'paused' : 'trading', isPaused === expectPaused,
+              isPaused ? 'paused, but EXPECT_PAUSED is not true' : 'trading, but EXPECT_PAUSED is true');
+
+            const names = ['SY owner', 'YT owner', 'Pool owner', 'YT treasury', 'Pool treasury'];
+            owners.forEach((r, i) => {
+              const want = padded(i < 3 ? env.OWNER : env.TREASURY);
+              const got = address(r);
+              check(names[i], got, got === want, `${got}, expected ${want}`);
+            });
+
+            // The xSTRK rate never falls in normal running. Below its high means xSTRK lost value.
+            const now = u256(rate);
+            const high = u256(stored);
+            check('xSTRK rate', `${decimal(now, 6)} STRK, high ${decimal(high, 6)}`, now >= high, 'below its high');
+
+            const capped = u256(cap);
+            const used = capped === 0n ? ONE : (u256(supply) * ONE) / capped;
+            check('Deposit cap used', `${decimal(used * 100n, 2)}%`, used < (ONE * 90n) / 100n, 'over 90% of the cap is used');
+
+            const apy = Math.exp(Number(u256(state, 6)) / 1e18) - 1;
+            check('Pool fixed rate', `${(apy * 100).toFixed(2)}% a year`, apy > 0.005 && apy < 0.3, 'outside 0.5% to 30% a year');
+
+            const days = Math.floor((Number(expiry[0]) - Date.now() / 1000) / 86400);
+            check('Maturity', `${days} days left`, days > 14, 'under two weeks to maturity');
+          } catch (e) {
+            problems.push(`Could not read the contracts: ${e.message}`);
+          }
+
+          const report = ['| | Check | Value |', '|---|---|---|', ...rows, '', problems.length ? problems.map((p) => `- ${p}`).join('\n') : 'All checks passed.'].join('\n');
+          console.log(report);
+          if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, report + '\n');
+          if (problems.length) {
+            for (const p of problems) console.log(`::error::${p}`);
+            process.exit(1);
+          }
+          SCRIPT

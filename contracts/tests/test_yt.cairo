@@ -6,7 +6,8 @@ use contracts::math::ONE;
 use snforge_std::{start_cheat_caller_address, stop_cheat_caller_address};
 use super::utils::{
     EXPIRY, alice, approve, assert_error, assert_reverts, balance, bob, deploy, e18, give_xstrk,
-    open_position, owner, redeem_py, set_rate, sy_deposit, transfer, treasury, warp,
+    hand_over_to_bob, open_position, owner, redeem_py, set_rate, sy_deposit, transfer, treasury,
+    warp,
 };
 
 const RATE_1_1: u256 = 1100000000000000000;
@@ -177,4 +178,19 @@ fn fee_rate_is_owner_only_and_capped() {
     stop_cheat_caller_address(s.yt);
 
     assert_eq!(IYTDispatcher { contract_address: s.yt }.interest_fee_rate(), 100000000000000000);
+}
+
+#[test]
+#[feature("safe_dispatcher")]
+fn ownership_moves_in_two_steps() {
+    let s = deploy();
+    hand_over_to_bob(s.yt);
+    let safe = IYTSafeDispatcher { contract_address: s.yt };
+    start_cheat_caller_address(s.yt, owner());
+    assert_error(safe.set_interest_fee_rate(0), 'Caller is not the owner');
+    stop_cheat_caller_address(s.yt);
+    start_cheat_caller_address(s.yt, bob());
+    safe.set_interest_fee_rate(0).unwrap();
+    stop_cheat_caller_address(s.yt);
+    assert_eq!(IYTDispatcher { contract_address: s.yt }.interest_fee_rate(), 0);
 }

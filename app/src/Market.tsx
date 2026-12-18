@@ -30,6 +30,9 @@ import {
   loadPoolActivity,
   loadPoolState,
   loadRateHistory,
+  loadTreasuryInterest,
+  rateGrowth,
+  redeemTreasuryInterestCalls,
   removeLiquidityCalls,
   setFeeRateCalls,
   setPausedCalls,
@@ -84,11 +87,18 @@ export function Market(p: ActionProps) {
   const [asTable, setAsTable] = useState(false);
   const [activity, setActivity] = useState<Activity>(null);
 
+  // The app reads the last month once for everyone; the other ranges are read here.
+  const appMonth = p.month;
+  useEffect(() => {
+    if (appMonth !== null) setCache((c) => (c[30] ? c : { ...c, 30: appMonth }));
+  }, [appMonth]);
+
   useEffect(() => {
     if (cache[days]) {
       setShown(days);
       return;
     }
+    if (days === 30) return;
     let live = true;
     loadRateHistory(market.xstrk, days)
       .then((points) => points.length >= 2 ? points : ('failed' as const))
@@ -126,14 +136,13 @@ export function Market(p: ActionProps) {
   const loaded = shown === null ? undefined : cache[shown];
   const points = Array.isArray(loaded) ? loaded : null;
   const range = RANGES.find((r) => r.days === shown) ?? RANGES[1];
-  const change = points ? growth(points) : null;
+  const change = points ? rateGrowth(points) : null;
   // Young vaults or pruned nodes can return less history than asked for.
   const span = points && points.length > 1 ? points[points.length - 1].time - points[0].time : 0;
   const period = points && span < range.days * 86400 * 0.9 ? `since ${shortDate(points[0].time)}` : `over ${range.name}`;
 
   // The pool's SY part earns xSTRK yield: last month's pace, or the research's 6.5% until it loads.
-  const month = cache[30];
-  const monthPace = Array.isArray(month) ? (growth(month)?.yearly ?? null) : null;
+  const monthPace = p.pace;
   const supply: Supply | null =
     pool && !state.expired
       ? {
@@ -145,6 +154,7 @@ export function Market(p: ActionProps) {
 
   return (
     <>
+      {pool && !state.expired && <RateCompare {...p} pool={pool} />}
       <section className="market" aria-label="Market">
         <div className="market-head">
           <h2 className="list-title">xSTRK rate</h2>
@@ -262,10 +272,58 @@ export function Market(p: ActionProps) {
   );
 }
 
+/**
+ * The pool's fixed rate beside what xSTRK earned over the last month: two bars on one scale that
+ * starts at zero, each labelled with its value.
+ */
+function RateCompare(p: ActionProps & { pool: PoolState }) {
+  const { pool, pace, market, month } = p;
+  const fixed = impliedApy(pool);
+  const scale = Math.max(fixed, pace ?? 0, 0.01);
+  const width = (v: number) => `${(Math.max(0, v) / scale) * 100}%`;
+  const due = formatDate(market.expiry);
+  let read: string;
+  if (pace === null) read = month === 'failed' ? 'The xSTRK yield is not available from this network node right now.' : 'Reading the xSTRK yield…';
+  else if (pace <= 0) read = 'xSTRK earned nothing over the last month. PT still pays its fixed rate.';
+  else {
+    const gap = fixed - pace;
+    read = `The fixed rate is ${formatRate(Math.abs(gap))} a year ${gap >= 0 ? 'above' : 'below'} what xSTRK earned over the last month.`;
+  }
+  return (
+    <section className="list compare" aria-label="Fixed or floating">
+      <h2 className="list-title">Fixed or floating</h2>
+      <div className="bars">
+        <div className="bar-row" title={`Fixed rate until ${due}: ${formatRate(fixed)} a year`}>
+          <div className="bar-label">
+            <span>Fixed rate, until {due}</span>
+            <span className="num">{formatRate(fixed)}</span>
+          </div>
+          <div className="bar-track">
+            <div className="bar-fill fixed" style={{ width: width(fixed) }} />
+          </div>
+        </div>
+        <div className="bar-row" title={pace === null ? 'xSTRK yield over the last month: not loaded' : `xSTRK yield over the last month: ${formatRate(pace)} a year`}>
+          <div className="bar-label">
+            <span>xSTRK yield, last month</span>
+            <span className="num">{pace === null ? '–' : formatRate(pace)}</span>
+          </div>
+          <div className="bar-track">
+            {pace !== null && <div className="bar-fill floating" style={{ width: width(pace) }} />}
+          </div>
+        </div>
+      </div>
+      <p className="fine flush">
+        {read} Before fees, locking now wins if xSTRK yields less than {formatRate(fixed)} a year until {due}.
+      </p>
+    </section>
+  );
+}
+
 /** Pausing, the deposit cap and the fee on yield. Only the wallet that owns the contracts sees this. */
 function OwnerControls(p: ActionProps) {
   const { market, state, pool, user } = p;
   const [owners, setOwners] = useState<Owners | null>(null);
+  const [treasuryInterest, setTreasuryInterest] = useState<bigint | null>(null);
   const [sheet, setSheet] = useState<'cap' | 'fee' | null>(null);
 
   useEffect(() => {
@@ -276,10 +334,16 @@ function OwnerControls(p: ActionProps) {
       },
       () => undefined,
     );
+    loadTreasuryInterest(market).then(
+      (v) => {
+        if (live) setTreasuryInterest(v);
+      },
+      () => undefined,
+    );
     return () => {
       live = false;
     };
-  }, [market]);
+  }, [market, state.expired]);
 
   if (!owners || !user) return null;
   const me = toAddress(user);
@@ -287,6 +351,12 @@ function OwnerControls(p: ActionProps) {
   const ownsSy = owners.sy === me;
   const ownsYt = owners.yt === me;
   if (!ownsPool && !ownsSy && !ownsYt) return null;
+
+  const checks = healthChecks(p, owners, me);
+
+  async function collectTreasury() {
+    await p.run('Collect treasury yield', async () => ({ kind: 'public', calls: redeemTreasuryInterestCalls(market.yt) }));
+  }
 
   async function togglePause() {
     if (!market.pool || !pool) return;
@@ -331,6 +401,37 @@ function OwnerControls(p: ActionProps) {
       {ownsPool && (
         <p className="fine">Pausing stops swaps and new liquidity. Withdrawing liquidity, redeeming and offers keep working.</p>
       )}
+      <h3 className="list-subtitle">Checks</h3>
+      <dl className="facts checks">
+        {checks.map((c) => (
+          <div key={c.name} className="fact">
+            <dt>
+              <span className={c.ok ? 'dot confirmed' : 'dot failed'} aria-hidden="true" />
+              {c.name}
+            </dt>
+            <dd>
+              {c.value}
+              <span className="sr-only">{c.ok ? ', fine' : ', needs a look'}</span>
+            </dd>
+          </div>
+        ))}
+      </dl>
+      <p className="fine">
+        The same checks run every hour from GitHub, which emails you when one fails. See Operations in the README.
+      </p>
+      {treasuryInterest !== null && treasuryInterest > 0n && (
+        <div className="offer-tip">
+          <span>
+            {formatUnits(treasuryInterest, 4)} SY of yield on unredeemed PT is waiting for the treasury
+            {state.expired ? '.' : ', from maturity on.'}
+          </span>
+          {state.expired && (
+            <button type="button" className="pill" disabled={!p.canSign} onClick={() => void collectTreasury()}>
+              Collect
+            </button>
+          )}
+        </div>
+      )}
       {sheet === 'cap' && (
         <Sheet title="Deposit cap" onClose={() => setSheet(null)}>
           <CapForm {...p} done={() => setSheet(null)} />
@@ -343,6 +444,41 @@ function OwnerControls(p: ActionProps) {
       )}
     </section>
   );
+}
+
+type Health = { name: string; value: string; ok: boolean };
+
+/** What the hourly monitor checks, read here from the state the app already has. */
+function healthChecks(p: ActionProps, owners: Owners, me: string): Health[] {
+  const { state, pool, market } = p;
+  const list: Health[] = [];
+  if (pool) list.push({ name: 'Pool', value: pool.paused ? 'Paused' : 'Trading', ok: !pool.paused });
+  list.push({
+    name: 'xSTRK rate',
+    value: state.rate >= state.index ? 'At its high' : `Below its high of ${formatUnits(state.index, 4)}`,
+    ok: state.rate >= state.index,
+  });
+  const used = state.cap === 0n ? ONE : (state.supply * ONE) / state.cap;
+  list.push({ name: 'Deposit cap used', value: formatPercent(used), ok: used < (ONE * 90n) / 100n });
+  if (pool && !state.expired) {
+    const apy = impliedApy(pool);
+    list.push({ name: 'Pool fixed rate', value: `${formatRate(apy)} a year`, ok: apy > 0.005 && apy < 0.3 });
+  }
+  const days = daysUntil(market.expiry);
+  list.push({ name: 'Maturity', value: state.expired ? 'Matured' : `${days} days left`, ok: state.expired || days > 14 });
+  const all = [owners.sy, owners.yt, ...(owners.pool ? [owners.pool] : [])];
+  list.push({
+    name: 'Owner',
+    value: all.every((o) => o === me) ? 'This wallet, all contracts' : 'Not this wallet on every contract',
+    ok: all.every((o) => o === me),
+  });
+  const treasuries = [owners.ytTreasury, ...(owners.poolTreasury ? [owners.poolTreasury] : [])];
+  list.push({
+    name: 'Treasury',
+    value: treasuries.every((t) => t === me) ? 'This wallet' : shortAddress(treasuries[0]),
+    ok: true,
+  });
+  return list;
 }
 
 function CapForm(p: ActionProps & { done: () => void }) {
@@ -473,7 +609,7 @@ function AddLiquidity(
   );
 }
 
-function RemoveLiquidity(p: ActionProps & { pool: PoolState; done: () => void }) {
+export function RemoveLiquidity(p: ActionProps & { pool: PoolState; done: () => void }) {
   const { market, pool, mode } = p;
   const [text, setText] = useState('');
   const [keep, setKeep] = useState(false);
@@ -584,15 +720,6 @@ function breakdown({ earnings, xstrkApy, assumed }: Supply, activity: Activity, 
     `and ${formatRate(earnings.fromFixed)} from the fixed rate on the ${100 - sy}% in PT.${feeNote} ` +
     'Estimates move with rates and trades. Rates are in STRK, not dollars.'
   );
-}
-
-function growth(points: RatePoint[]): { total: number; yearly: number } | null {
-  const first = points[0];
-  const last = points[points.length - 1];
-  const seconds = last.time - first.time;
-  if (seconds <= 0) return null;
-  const ratio = Number((last.rate * 1_000_000_000n) / first.rate) / 1e9;
-  return { total: ratio - 1, yearly: Math.pow(ratio, (365 * 86400) / seconds) - 1 };
 }
 
 const shortDate = (t: number) =>

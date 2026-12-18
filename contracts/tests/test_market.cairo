@@ -7,6 +7,7 @@ use contracts::interfaces::{
 };
 use contracts::market_math::{exp, ln};
 use contracts::math::ONE;
+use core::num::traits::Zero;
 use snforge_std::{
     CheatSpan, ContractClassTrait, DeclareResultTrait, cheat_caller_address, declare,
     start_cheat_caller_address, stop_cheat_caller_address,
@@ -14,7 +15,7 @@ use snforge_std::{
 use starknet::ContractAddress;
 use super::utils::{
     EXPIRY, Setup, alice, approve, assert_error, assert_reverts, balance, bob, deploy, e18,
-    give_xstrk, mint_py, owner, sy_deposit, treasury, warp,
+    give_xstrk, hand_over_to_bob, mint_py, owner, sy_deposit, treasury, warp,
 };
 
 /// 40.0
@@ -382,6 +383,74 @@ fn only_the_owner_pauses() {
     assert_reverts(IMarketSafeDispatcher { contract_address: p.market }.set_paused(true));
     stop_cheat_caller_address(p.market);
     assert(!IMarketDispatcher { contract_address: p.market }.is_paused(), 'paused');
+}
+
+fn set_guardian(p: Pool, guardian: ContractAddress) {
+    start_cheat_caller_address(p.market, owner());
+    IMarketDispatcher { contract_address: p.market }.set_guardian(guardian);
+    stop_cheat_caller_address(p.market);
+}
+
+#[test]
+#[feature("safe_dispatcher")]
+fn guardian_pauses_but_cannot_unpause() {
+    let p = seeded();
+    let market = IMarketDispatcher { contract_address: p.market };
+    let safe = IMarketSafeDispatcher { contract_address: p.market };
+    assert(market.guardian().is_zero(), 'guardian at deploy');
+
+    start_cheat_caller_address(p.market, carol());
+    assert_error(safe.set_guardian(carol()), 'Caller is not the owner');
+    assert_error(safe.set_paused(true), 'Market: not owner or guardian');
+    stop_cheat_caller_address(p.market);
+    set_guardian(p, carol());
+    assert(market.guardian() == carol(), 'guardian');
+
+    start_cheat_caller_address(p.market, carol());
+    market.set_paused(true);
+    assert_error(safe.set_paused(false), 'Market: only owner unpauses');
+    stop_cheat_caller_address(p.market);
+    assert(market.is_paused(), 'not paused');
+
+    // Only the owner opens trading again.
+    pause_pool(p, false);
+    bob_buys_10_pt(p);
+    assert_eq!(balance(p.s.pt, bob()), e18(10));
+}
+
+#[test]
+#[feature("safe_dispatcher")]
+fn removed_guardian_cannot_pause() {
+    let p = seeded();
+    set_guardian(p, carol());
+    set_guardian(p, Zero::zero());
+    assert(IMarketDispatcher { contract_address: p.market }.guardian().is_zero(), 'guardian');
+    start_cheat_caller_address(p.market, carol());
+    assert_error(
+        IMarketSafeDispatcher { contract_address: p.market }.set_paused(true),
+        'Market: not owner or guardian',
+    );
+    stop_cheat_caller_address(p.market);
+}
+
+#[test]
+#[feature("safe_dispatcher")]
+fn market_ownership_moves_in_two_steps() {
+    let p = seeded();
+    hand_over_to_bob(p.market);
+    let market = IMarketDispatcher { contract_address: p.market };
+    let safe = IMarketSafeDispatcher { contract_address: p.market };
+    start_cheat_caller_address(p.market, owner());
+    assert_error(safe.set_paused(true), 'Market: not owner or guardian');
+    assert_error(safe.set_treasury(owner()), 'Caller is not the owner');
+    stop_cheat_caller_address(p.market);
+    start_cheat_caller_address(p.market, bob());
+    market.set_paused(true);
+    market.set_paused(false);
+    market.set_guardian(carol());
+    stop_cheat_caller_address(p.market);
+    assert(!market.is_paused(), 'paused');
+    assert(market.guardian() == carol(), 'guardian');
 }
 
 /// Buying PT and selling the same amount straight back never returns more SY than it cost.

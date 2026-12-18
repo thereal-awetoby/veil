@@ -1,4 +1,5 @@
 import { useEffect, useRef, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 
 type IconProps = { size?: number };
 
@@ -125,7 +126,10 @@ export function PairMark({ size = 32 }: { size?: number }) {
   );
 }
 
-/** A modal panel: a bottom sheet on phones, a centred dialog on wider screens. */
+/**
+ * A modal panel: a bottom sheet on phones, a centred dialog on wider screens. It is drawn at the
+ * top of the app, because a frosted pane around it would hold a fixed overlay inside the pane.
+ */
 export function Sheet(props: { title: string; onClose: () => void; children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
   const { onClose } = props;
@@ -143,7 +147,7 @@ export function Sheet(props: { title: string; onClose: () => void; children: Rea
     };
   }, [onClose]);
 
-  return (
+  return createPortal(
     <div className="scrim" onClick={onClose}>
       <div
         className="sheet"
@@ -162,7 +166,8 @@ export function Sheet(props: { title: string; onClose: () => void; children: Rea
         </div>
         {props.children}
       </div>
-    </div>
+    </div>,
+    document.querySelector('.app') ?? document.body,
   );
 }
 

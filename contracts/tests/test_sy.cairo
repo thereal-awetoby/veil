@@ -4,8 +4,8 @@ use contracts::interfaces::{
 use contracts::math::ONE;
 use snforge_std::{start_cheat_caller_address, stop_cheat_caller_address};
 use super::utils::{
-    alice, approve, assert_error, assert_reverts, balance, bob, deploy, e18, give_xstrk, mint_strk,
-    owner, set_rate, sy_deposit,
+    alice, approve, assert_error, assert_reverts, balance, bob, deploy, e18, give_xstrk,
+    hand_over_to_bob, mint_strk, owner, set_rate, sy_deposit,
 };
 
 #[test]
@@ -100,4 +100,59 @@ fn only_owner_sets_cap() {
     start_cheat_caller_address(s.sy, alice());
     assert_reverts(ISYSafeDispatcher { contract_address: s.sy }.set_supply_cap(0));
     stop_cheat_caller_address(s.sy);
+}
+
+#[test]
+#[feature("safe_dispatcher")]
+fn guardian_can_only_lower_the_cap() {
+    let s = deploy();
+    let sy = ISYDispatcher { contract_address: s.sy };
+    let safe = ISYSafeDispatcher { contract_address: s.sy };
+
+    // No guardian at first, and only the owner names one.
+    start_cheat_caller_address(s.sy, alice());
+    assert_error(safe.set_supply_cap(e18(10)), 'SY: not owner or guardian');
+    assert_error(safe.set_guardian(alice()), 'Caller is not the owner');
+    stop_cheat_caller_address(s.sy);
+    start_cheat_caller_address(s.sy, owner());
+    sy.set_guardian(alice());
+    stop_cheat_caller_address(s.sy);
+    assert(sy.guardian() == alice(), 'guardian');
+
+    start_cheat_caller_address(s.sy, alice());
+    sy.set_supply_cap(e18(10));
+    assert_error(safe.set_supply_cap(e18(11)), 'SY: only owner raises cap');
+    stop_cheat_caller_address(s.sy);
+    assert_eq!(sy.supply_cap(), e18(10));
+
+    // Deposits stop at the lower cap. Redeeming still works.
+    give_xstrk(s, bob(), e18(12));
+    assert_eq!(sy_deposit(s, bob(), s.vault, e18(10)), e18(10));
+    approve(s.vault, bob(), s.sy, e18(2));
+    start_cheat_caller_address(s.sy, bob());
+    assert_error(safe.deposit(bob(), s.vault, e18(2), 0), 'SY: cap exceeded');
+    sy.redeem(bob(), e18(4), s.vault, 0);
+    stop_cheat_caller_address(s.sy);
+    assert_eq!(balance(s.vault, bob()), e18(6));
+
+    // Only the owner raises it again.
+    start_cheat_caller_address(s.sy, owner());
+    sy.set_supply_cap(e18(100));
+    stop_cheat_caller_address(s.sy);
+    assert_eq!(sy.supply_cap(), e18(100));
+}
+
+#[test]
+#[feature("safe_dispatcher")]
+fn ownership_moves_in_two_steps() {
+    let s = deploy();
+    hand_over_to_bob(s.sy);
+    let safe = ISYSafeDispatcher { contract_address: s.sy };
+    start_cheat_caller_address(s.sy, owner());
+    assert_error(safe.set_supply_cap(0), 'SY: not owner or guardian');
+    stop_cheat_caller_address(s.sy);
+    start_cheat_caller_address(s.sy, bob());
+    ISYDispatcher { contract_address: s.sy }.set_supply_cap(0);
+    stop_cheat_caller_address(s.sy);
+    assert_eq!(ISYDispatcher { contract_address: s.sy }.supply_cap(), 0);
 }

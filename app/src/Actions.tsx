@@ -28,11 +28,13 @@ import {
   sellYtCalls,
   splitCalls,
   syFromPy,
+  toAddress,
   type Balances,
   type Market,
   type MarketState,
+  type RatePoint,
 } from './lib/chain';
-import { priceToApy, type Offer } from './lib/board';
+import { fillCost, priceToApy, type Offer } from './lib/board';
 import { lockFromPrivate, lockFromShadow, runInShadow, spendInShadow } from './lib/private';
 import {
   ONE,
@@ -44,10 +46,13 @@ import {
   parseUnits,
   toInputText,
 } from './lib/units';
+import { TakeOffer } from './Offers';
 import { IconArrowDown, IconChevron, PairMark, Sheet, TokenMark, type TokenKind } from './ui';
 
 export type Mode = 'public' | 'private';
 export type ActionTab = 'lock' | 'trade' | 'redeem' | 'claim';
+/** Which side of a tab to open: buy or sell YT, sell PT or redeem. */
+export type ActionSub = 'buy' | 'sell' | 'redeem';
 
 export type Tx = { kind: 'public'; calls: Call[] } | { kind: 'private'; actions: STRK20_ACTION[] };
 export type Run = (label: string, build: () => Promise<Tx>) => Promise<boolean>;
@@ -79,12 +84,20 @@ export type ActionProps = {
   offers: Offer[];
   /** Shows the offer board. */
   showOffers: () => void;
+  /** The xSTRK rate over the last month, read once by the app. Null while it loads. */
+  month: RatePoint[] | 'failed' | null;
+  /** The xSTRK yield over the last month as a yearly rate. Null until it loads, or if it failed. */
+  pace: number | null;
+  /** Opens the notes on what private mode hides. */
+  explainPrivacy: () => void;
 };
 
 const now = () => Math.floor(Date.now() / 1000);
 
-export function ActionPanel(props: ActionProps & { tab: ActionTab; setTab: (tab: ActionTab) => void }) {
-  const { tab, setTab, ...rest } = props;
+export function ActionPanel(
+  props: ActionProps & { tab: ActionTab; setTab: (tab: ActionTab) => void; sub: ActionSub | null; visit: number },
+) {
+  const { tab, setTab, sub, visit, ...rest } = props;
   const tabs: { id: ActionTab; label: string }[] = [
     { id: 'lock', label: 'Lock' },
     ...(rest.pool ? [{ id: 'trade' as const, label: 'Trade' }] : []),
@@ -108,8 +121,8 @@ export function ActionPanel(props: ActionProps & { tab: ActionTab; setTab: (tab:
         ))}
       </div>
       {current === 'lock' && <LockForm {...rest} />}
-      {current === 'trade' && rest.pool && <TradeForm {...rest} pool={rest.pool} />}
-      {current === 'redeem' && <ExitForm {...rest} />}
+      {current === 'trade' && rest.pool && <TradeForm key={visit} {...rest} pool={rest.pool} initial={sub} />}
+      {current === 'redeem' && <ExitForm key={visit} {...rest} initial={sub} />}
       {current === 'claim' && <ClaimForm {...rest} />}
     </div>
   );
@@ -286,6 +299,14 @@ function LockForm(p: ActionProps) {
     else if (live && !fits) problem = 'Too large for the pool right now.';
   }
   const moved = problem === null && tradeRate !== null && smallRate !== null && smallRate - tradeRate > 0.005;
+
+  // An offer that locks more than this lock would, or than a small lock with no amount yet.
+  const [taking, setTaking] = useState<Offer | null>(null);
+  const me = p.holder ? toAddress(p.holder) : null;
+  const best = p.offers.find((o) => o.maker !== me) ?? null;
+  const bestApy = best ? priceToApy(best.price, market.expiry, at) : null;
+  const beatBy = bestApy !== null && live && !state.expired ? bestApy - (rate ?? smallRate ?? Infinity) : null;
+  const offerBeats = beatBy !== null && beatBy > 0.0001;
   const ready = p.canSign && !!p.holder && spend.amount !== null && spend.amount > 0n && problem === null;
 
   async function submit() {
@@ -349,6 +370,26 @@ function LockForm(p: ActionProps) {
           PT offers lock up to {formatRate(priceToApy(p.offers[0].price, market.expiry, at))} a year now
         </button>
       )}
+      {offerBeats && best && bestApy !== null && (
+        <div className="offer-tip">
+          <span>
+            An offer locks {formatRate(bestApy)} a year, for up to {formatRounded(fillCost(best, best.ptLeft), 2)} STRK.
+          </span>
+          <button type="button" className="pill" onClick={() => (p.user ? setTaking(best) : p.connect())}>
+            Take it
+          </button>
+        </div>
+      )}
+      {taking && (
+        <Sheet title="Take offer" onClose={() => setTaking(null)}>
+          <TakeOffer
+            {...p}
+            offer={taking}
+            initial={spend.isStrk && spend.amount !== null && spend.amount > 0n ? spend.amount : undefined}
+            done={() => setTaking(null)}
+          />
+        </Sheet>
+      )}
       <p className="fine">
         {mode === 'private' && 'Paid from your private balance. Your shadow account holds the PT. '}
         {live
@@ -369,8 +410,8 @@ function simulatedDue(py: bigint, expiry: number, feeRate: bigint): bigint {
 
 /* Trade YT */
 
-function TradeForm(p: ActionProps & { pool: PoolState }) {
-  const [side, setSide] = useState<'buy' | 'sell'>('buy');
+function TradeForm(p: ActionProps & { pool: PoolState; initial: ActionSub | null }) {
+  const [side, setSide] = useState<'buy' | 'sell'>(p.initial === 'sell' ? 'sell' : 'buy');
   return (
     <>
       <div className="subtabs" role="group" aria-label="Buy or sell YT">
@@ -521,9 +562,9 @@ function SellYt(p: ActionProps & { pool: PoolState }) {
 
 /* Exit: sell PT to the pool, or redeem */
 
-function ExitForm(p: ActionProps) {
+function ExitForm(p: ActionProps & { initial: ActionSub | null }) {
   const canSell = p.pool !== null && !p.state.expired;
-  const [way, setWay] = useState<'sell' | 'redeem'>('sell');
+  const [way, setWay] = useState<'sell' | 'redeem'>(p.initial === 'redeem' ? 'redeem' : 'sell');
   if (!canSell) return <RedeemForm {...p} />;
   return (
     <>

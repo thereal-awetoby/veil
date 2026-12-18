@@ -1,12 +1,15 @@
 use contracts::interfaces::{
     IERC20Dispatcher, IERC20DispatcherTrait, IERC4626Dispatcher, IERC4626DispatcherTrait,
-    ISYDispatcher, ISYDispatcherTrait, IYTDispatcher, IYTDispatcherTrait,
+    IOwnableTwoStepDispatcher, IOwnableTwoStepDispatcherTrait, IOwnableTwoStepSafeDispatcher,
+    IOwnableTwoStepSafeDispatcherTrait, ISYDispatcher, ISYDispatcherTrait, IYTDispatcher,
+    IYTDispatcherTrait,
 };
 use contracts::math::ONE;
 use contracts::mocks::{
     IMockERC20Dispatcher, IMockERC20DispatcherTrait, IMockVaultDispatcher,
     IMockVaultDispatcherTrait,
 };
+use core::num::traits::Zero;
 use snforge_std::{
     ContractClassTrait, DeclareResultTrait, declare, start_cheat_block_timestamp_global,
     start_cheat_caller_address, stop_cheat_caller_address,
@@ -180,4 +183,36 @@ pub fn assert_error<T, +Drop<T>>(result: Result<T, Array<felt252>>, expected: fe
 
 pub fn assert_reverts<T, +Drop<T>>(result: Result<T, Array<felt252>>) {
     assert(result.is_err(), 'expected a revert');
+}
+
+/// The owner proposes bob, alice cannot accept, bob accepts, and the old owner is out.
+/// Until bob accepts, the owner keeps control.
+#[feature("safe_dispatcher")]
+pub fn hand_over_to_bob(target: ContractAddress) {
+    let own = IOwnableTwoStepDispatcher { contract_address: target };
+    let safe = IOwnableTwoStepSafeDispatcher { contract_address: target };
+
+    start_cheat_caller_address(target, alice());
+    assert_error(safe.transfer_ownership(alice()), 'Caller is not the owner');
+    stop_cheat_caller_address(target);
+
+    start_cheat_caller_address(target, owner());
+    own.transfer_ownership(bob());
+    stop_cheat_caller_address(target);
+    assert(own.owner() == owner(), 'moved before accept');
+    assert(own.pending_owner() == bob(), 'pending owner');
+
+    start_cheat_caller_address(target, alice());
+    assert_error(safe.accept_ownership(), 'Caller is not the pending owner');
+    stop_cheat_caller_address(target);
+
+    start_cheat_caller_address(target, bob());
+    own.accept_ownership();
+    stop_cheat_caller_address(target);
+    assert(own.owner() == bob(), 'new owner');
+    assert(own.pending_owner().is_zero(), 'pending left');
+
+    start_cheat_caller_address(target, owner());
+    assert_error(safe.transfer_ownership(owner()), 'Caller is not the owner');
+    stop_cheat_caller_address(target);
 }
