@@ -131,11 +131,6 @@ pub trait IMarket<TState> {
         max_sy_in: u256,
         data: Span<felt252>,
     ) -> u256;
-    /// Pays exactly `exact_sy_in` for `pt_out` PT. Reverts if `pt_out` costs more; any excess
-    /// stays in the pool. Callers work out `pt_out` off-chain from the same maths.
-    fn swap_exact_sy_for_pt(
-        ref self: TState, receiver: ContractAddress, exact_sy_in: u256, pt_out: u256,
-    ) -> u256;
     fn read_state(self: @TState) -> contracts::market_math::MarketState;
     /// SY out for selling `exact_pt_in` PT now.
     fn preview_sell_pt(self: @TState, exact_pt_in: u256) -> u256;
@@ -149,6 +144,10 @@ pub trait IMarket<TState> {
     fn initial_anchor(self: @TState) -> u256;
     fn treasury(self: @TState) -> ContractAddress;
     fn set_treasury(ref self: TState, treasury: ContractAddress);
+    /// True while swaps and new liquidity are paused. Removing liquidity always works.
+    fn is_paused(self: @TState) -> bool;
+    /// Owner only.
+    fn set_paused(ref self: TState, paused: bool);
 }
 
 /// Called by the market on the swap caller between paying out and collecting.
@@ -163,7 +162,8 @@ pub trait IMarketSwapCallback<TState> {
 /// the user: what is left over comes back as xSTRK.
 #[starknet::interface]
 pub trait IRouter<TState> {
-    /// Token -> SY -> exactly `pt_out` PT. `pt_out` comes from an off-chain quote.
+    /// Token -> SY -> exactly `pt_out` PT. `pt_out` comes from an off-chain quote. SY the pool
+    /// did not need comes back as xSTRK.
     fn buy_pt(
         ref self: TState,
         receiver: ContractAddress,

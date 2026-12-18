@@ -39,6 +39,17 @@ export async function disconnectWallet(wallet: Wallet): Promise<void> {
   await wallet.features['standard:disconnect']?.disconnect().catch(() => undefined);
 }
 
+/** Phones and tablets, where wallets are apps with their own browser rather than extensions. */
+export function onPhone(): boolean {
+  const agent = navigator.userAgent;
+  return /Android|iPhone|iPad|iPod/i.test(agent) || (navigator.maxTouchPoints > 1 && /Macintosh/.test(agent));
+}
+
+/** Opens this page in Xverse's in-app browser, using the link format from Xverse's docs. */
+export function xverseBrowserLink(): string {
+  return `https://connect.xverse.app/browser?url=${encodeURI(window.location.host + window.location.pathname)}`;
+}
+
 const LAST_WALLET = 'last-wallet';
 
 export function rememberWallet(name: string | null) {

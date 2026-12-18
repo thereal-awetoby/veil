@@ -1322,6 +1322,12 @@ h2 {
   font-size: 14px;
 }
 
+.sheet-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .choices {
   display: grid;
   gap: 6px;

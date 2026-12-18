@@ -259,6 +259,7 @@ function LockForm(p: ActionProps) {
 
   let problem: string | null = null;
   if (state.expired) problem = 'This market has matured. Locking is closed.';
+  else if (pool?.paused) problem = 'The pool is paused for now, so locking is closed.';
   else if (spend.amount !== null && spend.amount > 0n) {
     if (spend.over) problem = `More than your ${spend.source.where.toLowerCase()} holds.`;
     else if (spend.sy > state.capLeft) problem = `Over the deposit cap. ${formatUnits(state.capLeft, 2)} xSTRK left.`;
@@ -319,7 +320,7 @@ function LockForm(p: ActionProps) {
       <p className="fine">
         {mode === 'private' && 'Paid from your private balance. Your shadow account holds the PT. '}
         {live
-          ? 'Hold the PT to maturity to get the full amount, or sell it earlier at the pool price. Rates are in STRK, not dollars.'
+          ? 'Hold the PT to maturity to get the full amount, or sell it earlier at the pool price. Anything the pool does not need comes back as xSTRK. Rates are in STRK, not dollars.'
           : 'Simulated rate until the pool is set up. Until then, Lock splits your deposit: PT pays 1 STRK each at maturity and YT collects the xSTRK yield. Rates are in STRK, not dollars.'}
       </p>
       {spend.sheet}
@@ -367,6 +368,7 @@ function BuyYt(p: ActionProps & { pool: PoolState }) {
 
   let problem: string | null = null;
   if (state.expired) problem = 'This market has matured.';
+  else if (pool.paused) problem = 'The pool is paused for now.';
   else if (spend.over) problem = `More than your ${spend.source.where.toLowerCase()} holds.`;
   else if (spend.amount !== null && spend.amount > 0n && quote === null) problem = 'Too large for the pool right now.';
   const ready = p.canSign && !!p.holder && !!quote && problem === null;
@@ -430,6 +432,7 @@ function SellYt(p: ActionProps & { pool: PoolState }) {
 
   let problem: string | null = null;
   if (state.expired) problem = 'This market has matured.';
+  else if (pool.paused) problem = 'The pool is paused for now.';
   else if (p.user && amount !== null && amount > yt) problem = 'More YT than you hold.';
   else if (out === null) problem = 'Too large for the pool right now.';
   const ready = p.canSign && !!p.holder && amount !== null && amount > 0n && !!out && problem === null;
@@ -503,7 +506,8 @@ function SellPt(p: ActionProps & { pool: PoolState }) {
   }, [pool, state.index, amount]);
 
   let problem: string | null = null;
-  if (p.user && amount !== null && amount > pt) problem = 'More PT than you hold.';
+  if (pool.paused) problem = 'The pool is paused for now. You can still redeem PT + YT.';
+  else if (p.user && amount !== null && amount > pt) problem = 'More PT than you hold.';
   else if (out === null) problem = 'Too large for the pool right now.';
   const ready = p.canSign && !!p.holder && amount !== null && amount > 0n && !!out && problem === null;
 

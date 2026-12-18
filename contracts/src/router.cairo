@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /// User entry points for one market. Takes STRK or xSTRK, and pays out PT, YT, LP or xSTRK, so
 /// users never hold SY. Holds nothing between calls; anything left over at the end of a call
-/// goes to the receiver.
+/// goes to the receiver, SY as xSTRK.
 ///
 /// YT trades are flash swaps through the market's callback, as in Pendle:
 /// - buy YT: the market pays SY for PT that does not exist yet; in the callback the router
@@ -53,11 +53,14 @@ pub mod Router {
             amount_in: u256,
             pt_out: u256,
         ) -> u256 {
+            assert(pt_out > 0, 'Router: zero amount');
             let sy_amount = self._deposit(token_in, amount_in);
             let market = self.market.read();
             approve(self.sy.read(), market, sy_amount);
+            // Reverts with 'Market: slippage' if `pt_out` costs more than the deposit.
             IMarketDispatcher { contract_address: market }
-                .swap_exact_sy_for_pt(receiver, sy_amount, pt_out);
+                .swap_sy_for_exact_pt(receiver, pt_out, sy_amount, array![].span());
+            self._refund(receiver);
             pt_out
         }
 

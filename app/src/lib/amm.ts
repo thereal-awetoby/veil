@@ -22,6 +22,8 @@ export type PoolState = {
   lnFeeRateRoot: bigint;
   reserveFeePercent: bigint;
   expiry: number;
+  /** The owner has paused swaps and new liquidity. Withdrawing liquidity still works. */
+  paused: boolean;
 };
 
 /** Division truncating toward zero, as the contract's signed maths does. */
@@ -201,6 +203,31 @@ export function quoteAddLiquidity(s: PoolState, index: bigint, sy: bigint): { lp
 export function quoteRemoveLiquidity(s: PoolState, lp: bigint): { sy: bigint; pt: bigint } {
   if (s.totalLp === 0n) return { sy: 0n, pt: 0n };
   return { sy: (lp * s.totalSy) / s.totalLp, pt: (lp * s.totalPt) / s.totalLp };
+}
+
+export type LpEarnings = {
+  /** Share of the pool's value held as SY (xSTRK), 0 to 1. The rest is PT. */
+  syShare: number;
+  /** Yearly rate from xSTRK yield on the SY part, counted over the whole pool. */
+  fromYield: number;
+  /** Yearly rate from the PT part rising to 1 STRK at maturity, counted over the whole pool. */
+  fromFixed: number;
+  total: number;
+};
+
+/**
+ * What the pool's holdings earn a year before swap fees, if rates stay where they are: the SY
+ * part earns `xstrkApy`, and the PT part earns the pool's fixed rate. `rate` is STRK per xSTRK.
+ */
+export function lpEarnings(s: PoolState, rate: bigint, now: number, xstrkApy: number): LpEarnings {
+  const syValue = Number((s.totalSy * rate) / ONE) / 1e18;
+  const ptValue = (Number(s.totalPt) / 1e18) * ptPrice(s, now);
+  const value = syValue + ptValue;
+  if (!(value > 0)) return { syShare: 0, fromYield: 0, fromFixed: 0, total: 0 };
+  const syShare = syValue / value;
+  const fromYield = syShare * xstrkApy;
+  const fromFixed = (1 - syShare) * impliedApy(s);
+  return { syShare, fromYield, fromFixed, total: fromYield + fromFixed };
 }
 
 /** Takes `bps` basis points off an amount, for slippage limits. */
