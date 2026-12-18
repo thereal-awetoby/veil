@@ -1,4 +1,4 @@
-import { RpcProvider, type Call } from 'starknet';
+import { RpcProvider, hash, type Call } from 'starknet';
 import { MARKET_ADDRESS, ROUTER_ADDRESS, RPC_URL, YT_ADDRESS } from '../config';
 import type { PoolState } from './amm';
 import { ONE } from './units';
@@ -59,9 +59,9 @@ export async function loadMarket(): Promise<Market> {
   };
 }
 
-/** The pool's state, as Market.read_state returns it: seven u256 then the expiry. */
+/** The pool's state, as Market.read_state returns it (seven u256 then the expiry), and whether it is paused. */
 export async function loadPoolState(pool: string): Promise<PoolState> {
-  const r = await read(pool, 'read_state');
+  const [r, paused] = await Promise.all([read(pool, 'read_state'), read(pool, 'is_paused')]);
   return {
     totalPt: readU256(r, 0),
     totalSy: readU256(r, 2),
@@ -71,6 +71,7 @@ export async function loadPoolState(pool: string): Promise<PoolState> {
     lnFeeRateRoot: readU256(r, 10),
     reserveFeePercent: readU256(r, 12),
     expiry: Number(BigInt(r[14])),
+    paused: BigInt(paused[0]) !== 0n,
   };
 }
 
@@ -286,26 +287,36 @@ async function rateAt(xstrk: string, block: number): Promise<bigint | null> {
   }
 }
 
-/**
- * The xSTRK rate over the last `days`, read at `points` evenly spaced blocks.
- * The first block is found from the recent block pace, then corrected once.
- */
-export async function loadRateHistory(xstrk: string, days: number, points = 24): Promise<RatePoint[]> {
-  const head = Number(await provider.getBlockNumber());
-  const headTime = await blockTime(head);
-  const target = headTime - days * 86400;
+/** The latest block and its time. */
+async function head(): Promise<{ block: number; time: number }> {
+  const block = Number(await provider.getBlockNumber());
+  return { block, time: await blockTime(block) };
+}
 
-  const probe = Math.max(0, head - 20_000);
-  const pace = Math.max(0.1, (headTime - (await blockTime(probe))) / Math.max(1, head - probe));
-  let start = Math.max(0, Math.round(head - (headTime - target) / pace));
-  let startTime = await blockTime(start);
-  if (start > 0 && Math.abs(startTime - target) > 3600) {
-    const rangePace = Math.max(0.1, (headTime - startTime) / Math.max(1, head - start));
-    start = Math.min(head - 1, Math.max(0, Math.round(start - (startTime - target) / rangePace)));
-    startTime = await blockTime(start);
+/** A block close to `target` (Unix seconds): found from the recent block pace, then corrected once. */
+async function blockNear(latest: { block: number; time: number }, target: number): Promise<{ block: number; time: number }> {
+  const probe = Math.max(0, latest.block - 20_000);
+  const pace = Math.max(0.1, (latest.time - (await blockTime(probe))) / Math.max(1, latest.block - probe));
+  let block = Math.max(0, Math.round(latest.block - (latest.time - target) / pace));
+  let time = await blockTime(block);
+  if (block > 0 && Math.abs(time - target) > 3600) {
+    const rangePace = Math.max(0.1, (latest.time - time) / Math.max(1, latest.block - block));
+    block = Math.min(latest.block - 1, Math.max(0, Math.round(block - (time - target) / rangePace)));
+    time = await blockTime(block);
   }
+  return { block, time };
+}
 
-  const span = Math.max(1, head - start);
+/** The xSTRK rate over the last `days`, read at `points` evenly spaced blocks. */
+export async function loadRateHistory(xstrk: string, days: number, points = 24): Promise<RatePoint[]> {
+  const latest = await head();
+  const headBlock = latest.block;
+  const headTime = latest.time;
+  const first = await blockNear(latest, headTime - days * 86400);
+  const start = first.block;
+  const startTime = first.time;
+
+  const span = Math.max(1, headBlock - start);
   const blocks = Array.from({ length: points }, (_, i) => Math.round(start + (span * i) / (points - 1)));
   const rates: (bigint | null)[] = [];
   for (let i = 0; i < blocks.length; i += 6) {
@@ -316,4 +327,42 @@ export async function loadRateHistory(xstrk: string, days: number, points = 24):
     if (rate === null || rate === 0n) return [];
     return [{ time: Math.round(startTime + ((headTime - startTime) * (block - start)) / span), rate }];
   });
+}
+
+export type PoolFees = {
+  /** Swap fees kept by liquidity providers, in SY. The treasury's share is left out. */
+  lpFeesSy: bigint;
+  trades: number;
+};
+
+const SWAP_EVENT = hash.getSelectorFromName('Swap');
+
+/**
+ * Swap fees paid to liquidity providers over the last `days`, from the pool's Swap events.
+ * Swap data: receiver, then pt_in, pt_out, sy_in, sy_out, sy_fee, sy_to_reserve as u256.
+ */
+export async function loadPoolFees(pool: string, days: number): Promise<PoolFees> {
+  const latest = await head();
+  const from = await blockNear(latest, latest.time - days * 86400);
+  let lpFeesSy = 0n;
+  let trades = 0;
+  let token: string | undefined;
+  // 20 pages of 500 events is far beyond this pool's volume; stop there rather than loop on.
+  for (let page = 0; page < 20; page++) {
+    const chunk = await provider.getEvents({
+      address: pool,
+      from_block: { block_number: from.block },
+      to_block: 'latest',
+      keys: [[SWAP_EVENT]],
+      chunk_size: 500,
+      continuation_token: token,
+    });
+    for (const event of chunk.events) {
+      lpFeesSy += readU256(event.data, 9) - readU256(event.data, 11);
+      trades += 1;
+    }
+    token = chunk.continuation_token;
+    if (!token) break;
+  }
+  return { lpFeesSy, trades };
 }

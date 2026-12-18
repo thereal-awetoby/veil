@@ -10,8 +10,11 @@ export const ROUTER_ADDRESS = '';
 /** Offer board for fixed-price PT. Leave empty to hide offers. */
 export const BOARD_ADDRESS = '';
 
-/** Slippage limits in basis points: buying PT pays a fixed SY amount, so keep it tight. */
-export const SLIPPAGE_BPS = { buyPt: 2n, buyYt: 10n, sell: 50n } as const;
+/**
+ * Slippage limits in basis points. Buying PT or YT asks for this much less than the quote, and
+ * the router sends back what the pool did not need as xSTRK.
+ */
+export const SLIPPAGE_BPS = { buyPt: 10n, buyYt: 10n, sell: 50n } as const;
 
 export const NETWORK_NAME = 'Sepolia';
 /** SN_SEPOLIA */

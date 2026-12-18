@@ -13,8 +13,8 @@ use snforge_std::{
 };
 use starknet::ContractAddress;
 use super::utils::{
-    EXPIRY, Setup, alice, approve, assert_error, balance, bob, deploy, e18, give_xstrk, mint_py,
-    owner, sy_deposit, treasury, warp,
+    EXPIRY, Setup, alice, approve, assert_error, assert_reverts, balance, bob, deploy, e18,
+    give_xstrk, mint_py, owner, sy_deposit, treasury, warp,
 };
 
 /// 40.0
@@ -88,11 +88,13 @@ fn close(actual: u256, expected: u256, tolerance: u256) -> bool {
 
 /// SY cost of 10 PT in the seeded pool.
 const COST_10_PT: u256 = 9848569853105694324;
+/// 0.001, sent on top of the cost.
+const EXTRA: u256 = 1000000000000000;
 
-/// Bob pays COST_10_PT + 0.001 xSTRK for exactly 10 PT.
+/// Bob sends COST_10_PT + EXTRA xSTRK for exactly 10 PT. The router returns the EXTRA.
 fn bob_buys_10_pt(p: Pool) {
     let s = p.s;
-    let paid = COST_10_PT + 1000000000000000;
+    let paid = COST_10_PT + EXTRA;
     give_xstrk(s, bob(), paid);
     approve(s.vault, bob(), p.router, paid);
     start_cheat_caller_address(p.router, bob());
@@ -133,14 +135,15 @@ fn buy_pt_through_router() {
 
     bob_buys_10_pt(p);
     assert_eq!(balance(s.pt, bob()), e18(10));
-    assert_eq!(balance(s.vault, bob()), 0);
+    // What the pool did not need comes back as xSTRK.
+    assert_eq!(balance(s.vault, bob()), EXTRA);
     assert_eq!(balance(s.sy, p.router), 0);
     let state = IMarketDispatcher { contract_address: p.market }.read_state();
     assert_eq!(state.total_pt, e18(990));
-    // The 0.001 SY over the cost stays in the pool; half the fee goes to the treasury.
-    assert(close(state.total_sy, 1009847142037310081394, 1000), 'total sy');
+    // The pool keeps the cost less the treasury's half of the fee.
+    assert(close(state.total_sy, 1009846142037310081394, 1000), 'total sy');
     assert(close(balance(s.sy, treasury()), 2427815795612930, 1000), 'treasury');
-    assert(close(state.last_ln_implied_rate, 63886801864036872, 1000), 'rate after buy');
+    assert(close(state.last_ln_implied_rate, 63886826233343903, 1000), 'rate after buy');
 }
 
 #[test]
@@ -148,7 +151,7 @@ fn buy_pt_through_router() {
 fn buy_pt_reverts_when_paying_too_little() {
     let p = seeded();
     let s = p.s;
-    let paid = COST_10_PT - 1000000000000000;
+    let paid = COST_10_PT - EXTRA;
     give_xstrk(s, bob(), paid);
     approve(s.vault, bob(), p.router, paid);
     start_cheat_caller_address(p.router, bob());
@@ -167,8 +170,8 @@ fn sell_pt_through_router() {
     start_cheat_caller_address(p.router, bob());
     let out = IRouterDispatcher { contract_address: p.router }.sell_pt(bob(), e18(5), 0);
     stop_cheat_caller_address(p.router);
-    assert(close(out, 4919127439387849042, 1000), 'xSTRK out');
-    assert_eq!(balance(s.vault, bob()), out);
+    assert(close(out, 4919127409684174237, 1000), 'xSTRK out');
+    assert_eq!(balance(s.vault, bob()), EXTRA + out);
     assert_eq!(balance(s.pt, bob()), e18(5));
     assert_eq!(balance(s.sy, p.router), 0);
 }
@@ -313,4 +316,116 @@ fn trading_closes_at_expiry() {
         .swap_sy_for_exact_pt(bob(), e18(1), e18(20), array![].span());
     stop_cheat_caller_address(p.market);
     assert_error(result, 'Market: expired');
+}
+
+fn pause_pool(p: Pool, paused: bool) {
+    start_cheat_caller_address(p.market, owner());
+    IMarketDispatcher { contract_address: p.market }.set_paused(paused);
+    stop_cheat_caller_address(p.market);
+}
+
+#[test]
+#[feature("safe_dispatcher")]
+fn pause_stops_swaps_and_new_liquidity() {
+    let p = seeded();
+    let s = p.s;
+    pause_pool(p, true);
+    assert(IMarketDispatcher { contract_address: p.market }.is_paused(), 'not paused');
+
+    let market = IMarketSafeDispatcher { contract_address: p.market };
+    start_cheat_caller_address(p.market, bob());
+    assert_error(market.swap_exact_pt_for_sy(bob(), e18(1), 0, array![].span()), 'Market: paused');
+    assert_error(
+        market.swap_sy_for_exact_pt(bob(), e18(1), e18(2), array![].span()), 'Market: paused',
+    );
+    assert_error(market.add_liquidity(bob(), e18(1), e18(1), 0), 'Market: paused');
+    stop_cheat_caller_address(p.market);
+
+    let paid = COST_10_PT + EXTRA;
+    give_xstrk(s, bob(), paid);
+    approve(s.vault, bob(), p.router, paid);
+    start_cheat_caller_address(p.router, bob());
+    let result = IRouterSafeDispatcher { contract_address: p.router }
+        .buy_pt(bob(), s.vault, paid, e18(10));
+    stop_cheat_caller_address(p.router);
+    assert_error(result, 'Market: paused');
+
+    // Unpausing opens trading again.
+    pause_pool(p, false);
+    bob_buys_10_pt(p);
+    assert_eq!(balance(s.pt, bob()), e18(10));
+}
+
+#[test]
+fn withdrawals_work_while_paused() {
+    let p = seeded();
+    let s = p.s;
+    pause_pool(p, true);
+    start_cheat_caller_address(p.market, alice());
+    let (sy_out, pt_out) = IMarketDispatcher { contract_address: p.market }
+        .remove_liquidity(alice(), e18(100), 0, 0);
+    stop_cheat_caller_address(p.market);
+    assert_eq!(sy_out, e18(100));
+    assert_eq!(pt_out, e18(100));
+    assert_eq!(balance(s.sy, alice()), e18(100));
+    assert_eq!(balance(s.pt, alice()), e18(100));
+}
+
+#[test]
+#[feature("safe_dispatcher")]
+fn only_the_owner_pauses() {
+    let p = seeded();
+    start_cheat_caller_address(p.market, bob());
+    assert_reverts(IMarketSafeDispatcher { contract_address: p.market }.set_paused(true));
+    stop_cheat_caller_address(p.market);
+    assert(!IMarketDispatcher { contract_address: p.market }.is_paused(), 'paused');
+}
+
+/// Buying PT and selling the same amount straight back never returns more SY than it cost.
+#[test]
+#[fuzzer(runs: 64, seed: 2026)]
+fn pt_round_trip_never_profits(amount: u128) {
+    let p = seeded();
+    let s = p.s;
+    let amount: u256 = amount.into();
+    let pt = amount % e18(400) + 1000000;
+    let shares = give_xstrk(s, bob(), e18(500));
+    sy_deposit(s, bob(), s.vault, shares);
+    approve(s.sy, bob(), p.market, e18(500));
+    let market = IMarketDispatcher { contract_address: p.market };
+    start_cheat_caller_address(p.market, bob());
+    let cost = market.swap_sy_for_exact_pt(bob(), pt, e18(500), array![].span());
+    stop_cheat_caller_address(p.market);
+
+    approve(s.pt, bob(), p.market, pt);
+    start_cheat_caller_address(p.market, bob());
+    let back = market.swap_exact_pt_for_sy(bob(), pt, 0, array![].span());
+    stop_cheat_caller_address(p.market);
+    assert(back <= cost, 'round trip paid out more');
+    assert_eq!(balance(s.sy, bob()), e18(500) - cost + back);
+    assert_eq!(balance(s.pt, bob()), 0);
+}
+
+/// Adding liquidity and removing it straight away never returns more SY or PT than went in.
+#[test]
+#[fuzzer(runs: 64, seed: 7)]
+fn liquidity_round_trip_never_profits(sy_seed: u128, pt_seed: u128) {
+    let p = seeded();
+    let s = p.s;
+    let sy_seed: u256 = sy_seed.into();
+    let pt_seed: u256 = pt_seed.into();
+    let sy_in = sy_seed % e18(300) + 1000000;
+    let pt_in = pt_seed % e18(300) + 1000000;
+    let shares = give_xstrk(s, dave(), e18(800));
+    sy_deposit(s, dave(), s.vault, shares);
+    mint_py(s, dave(), e18(400));
+    approve(s.sy, dave(), p.market, sy_in);
+    approve(s.pt, dave(), p.market, pt_in);
+    let market = IMarketDispatcher { contract_address: p.market };
+    start_cheat_caller_address(p.market, dave());
+    let (lp, sy_used, pt_used) = market.add_liquidity(dave(), sy_in, pt_in, 0);
+    let (sy_out, pt_out) = market.remove_liquidity(dave(), lp, 0, 0);
+    stop_cheat_caller_address(p.market);
+    assert(sy_used <= sy_in && pt_used <= pt_in, 'used more than offered');
+    assert(sy_out <= sy_used && pt_out <= pt_used, 'round trip paid out more');
 }

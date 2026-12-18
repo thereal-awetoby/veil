@@ -2,6 +2,8 @@
 /// PT/SY pool for one maturity, following Pendle V2's market: the curve and fees are in
 /// `market_math`. The contract is also the LP token. Swap fees are paid in SY; a share goes to
 /// the treasury and the rest stays with LPs. Trading closes at expiry; withdrawals stay open.
+/// The owner can pause swaps and new liquidity, for example while a bug is looked into.
+/// Removing liquidity is never paused.
 ///
 /// Tokens move by pull: the market sends its side first, calls the caller back if `data` is
 /// not empty (for flash swaps), then pulls the caller's side with transfer_from.
@@ -55,6 +57,7 @@ pub mod Market {
         reserve_fee_percent: u256,
         treasury: ContractAddress,
         entered: bool,
+        paused: bool,
     }
 
     #[event]
@@ -69,6 +72,7 @@ pub mod Market {
         Swap: Swap,
         ImpliedRateUpdated: ImpliedRateUpdated,
         TreasurySet: TreasurySet,
+        PausedSet: PausedSet,
     }
 
     #[derive(Drop, starknet::Event)]
@@ -110,6 +114,11 @@ pub mod Market {
     #[derive(Drop, starknet::Event)]
     pub struct TreasurySet {
         pub treasury: ContractAddress,
+    }
+
+    #[derive(Drop, starknet::Event)]
+    pub struct PausedSet {
+        pub paused: bool,
     }
 
     #[constructor]
@@ -159,6 +168,7 @@ pub mod Market {
             min_lp_out: u256,
         ) -> (u256, u256, u256) {
             self._enter();
+            self._assert_not_paused();
             let now = get_block_timestamp();
             assert(now < self.expiry.read(), 'Market: expired');
             let index = self._index_current();
@@ -223,6 +233,7 @@ pub mod Market {
             data: Span<felt252>,
         ) -> u256 {
             self._enter();
+            self._assert_not_paused();
             assert(exact_pt_in > 0, 'Market: zero amount');
             let index = self._index_current();
             let state = self._state();
@@ -270,18 +281,45 @@ pub mod Market {
             data: Span<felt252>,
         ) -> u256 {
             self._enter();
-            let paid = self._buy_pt(receiver, exact_pt_out, max_sy_in, false, data);
-            self._exit();
-            paid
-        }
+            self._assert_not_paused();
+            assert(exact_pt_out > 0, 'Market: zero amount');
+            let index = self._index_current();
+            let state = self._state();
+            let comp = pre_compute(state, index, get_block_timestamp());
+            let net_pt = pos(exact_pt_out);
+            let trade = calc_trade(state, comp, index, net_pt);
+            assert(trade.net_sy_to_account.neg, 'Market: zero cost');
+            let cost = trade.net_sy_to_account.mag;
+            assert(cost <= max_sy_in, 'Market: slippage');
+            let next = apply_trade(
+                state, comp, index, net_pt, trade.net_sy_to_account, trade.net_sy_to_reserve,
+            );
+            self._write(next);
 
-        fn swap_exact_sy_for_pt(
-            ref self: ContractState, receiver: ContractAddress, exact_sy_in: u256, pt_out: u256,
-        ) -> u256 {
-            self._enter();
-            self._buy_pt(receiver, pt_out, exact_sy_in, true, array![].span());
+            let sy = self.sy.read();
+            send(self.pt.read(), receiver, exact_pt_out);
+            send(sy, self.treasury.read(), trade.net_sy_to_reserve);
+            let caller = get_caller_address();
+            if data.len() > 0 {
+                IMarketSwapCallbackDispatcher { contract_address: caller }
+                    .swap_callback(0, exact_pt_out, cost, 0, data);
+            }
+            pull(sy, caller, cost);
+            self
+                .emit(
+                    Swap {
+                        caller,
+                        receiver,
+                        pt_in: 0,
+                        pt_out: exact_pt_out,
+                        sy_in: cost,
+                        sy_out: 0,
+                        sy_fee: trade.net_sy_fee,
+                        sy_to_reserve: trade.net_sy_to_reserve,
+                    },
+                );
             self._exit();
-            pt_out
+            cost
         }
 
         fn read_state(self: @ContractState) -> MarketState {
@@ -336,6 +374,16 @@ pub mod Market {
             self.treasury.write(treasury);
             self.emit(TreasurySet { treasury });
         }
+
+        fn is_paused(self: @ContractState) -> bool {
+            self.paused.read()
+        }
+
+        fn set_paused(ref self: ContractState, paused: bool) {
+            self.ownable.assert_only_owner();
+            self.paused.write(paused);
+            self.emit(PausedSet { paused });
+        }
     }
 
     fn send(token: ContractAddress, to: ContractAddress, amount: u256) {
@@ -362,6 +410,10 @@ pub mod Market {
 
         fn _exit(ref self: ContractState) {
             self.entered.write(false);
+        }
+
+        fn _assert_not_paused(self: @ContractState) {
+            assert(!self.paused.read(), 'Market: paused');
         }
 
         fn _state(self: @ContractState) -> MarketState {
@@ -400,57 +452,6 @@ pub mod Market {
             } else {
                 stored
             }
-        }
-
-        /// Sells `pt_out` PT to `receiver` for SY. Pays the cost, or all of `max_sy_in` when
-        /// `pay_all` is set (the excess stays in the pool).
-        fn _buy_pt(
-            ref self: ContractState,
-            receiver: ContractAddress,
-            pt_out: u256,
-            max_sy_in: u256,
-            pay_all: bool,
-            data: Span<felt252>,
-        ) -> u256 {
-            assert(pt_out > 0, 'Market: zero amount');
-            let index = self._index_current();
-            let state = self._state();
-            let comp = pre_compute(state, index, get_block_timestamp());
-            let net_pt = pos(pt_out);
-            let trade = calc_trade(state, comp, index, net_pt);
-            assert(trade.net_sy_to_account.neg, 'Market: zero cost');
-            let cost = trade.net_sy_to_account.mag;
-            assert(cost <= max_sy_in, 'Market: slippage');
-            let paid = if pay_all {
-                max_sy_in
-            } else {
-                cost
-            };
-            let next = apply_trade(state, comp, index, net_pt, neg(paid), trade.net_sy_to_reserve);
-            self._write(next);
-
-            send(self.pt.read(), receiver, pt_out);
-            send(self.sy.read(), self.treasury.read(), trade.net_sy_to_reserve);
-            let caller = get_caller_address();
-            if data.len() > 0 {
-                IMarketSwapCallbackDispatcher { contract_address: caller }
-                    .swap_callback(0, pt_out, paid, 0, data);
-            }
-            pull(self.sy.read(), caller, paid);
-            self
-                .emit(
-                    Swap {
-                        caller,
-                        receiver,
-                        pt_in: 0,
-                        pt_out,
-                        sy_in: paid,
-                        sy_out: 0,
-                        sy_fee: trade.net_sy_fee,
-                        sy_to_reserve: trade.net_sy_to_reserve,
-                    },
-                );
-            paid
         }
     }
 }

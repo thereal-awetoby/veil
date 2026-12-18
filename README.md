@@ -8,8 +8,8 @@ Testnet only. The contracts are not audited.
 
 - **SY** wraps xSTRK 1:1, or stakes STRK into xSTRK first. It redeems to xSTRK only, since Endur pays out STRK through a withdrawal queue.
 - **PT and YT.** One SY splits into PT and YT, one of each per STRK of value. At maturity each PT redeems for 1 STRK worth of xSTRK. Until then, YT collects the xSTRK staking yield, minus a fee on the yield. Before maturity, one PT plus one YT redeem together.
-- **Pool.** PT trades against SY on Pendle V2's curve, which sets the fixed rate. Buying PT below 1 STRK locks that rate until maturity. Liquidity providers earn swap fees, and part of each fee goes to the treasury.
-- **Router.** Users pay in STRK or xSTRK and get PT, YT, LP or xSTRK back. SY never stays in their wallet. Buying and selling YT are flash swaps through the pool.
+- **Pool.** PT trades against SY on Pendle V2's curve, which sets the fixed rate. Buying PT below 1 STRK locks that rate until maturity. Liquidity providers earn the xSTRK yield on the pool's SY, the fixed rate on its PT, and swap fees. Part of each fee goes to the treasury.
+- **Router.** Users pay in STRK or xSTRK and get PT, YT, LP or xSTRK back. SY never stays in their wallet. When buying, whatever the pool did not need comes back as xSTRK. Buying and selling YT are flash swaps through the pool.
 - **Offer board.** PT holders list PT at a fixed STRK price and buyers take it, in part or in full. This gives a fixed rate when the pool is thin.
 - **Private mode.** A STRK20 shadow account does the same calls, funded from your private balance in the privacy pool. It holds the positions, and exits go back to your private balance. Nothing on-chain links the shadow account to your wallet, but its balances, calls, amounts and timing are public. It needs a wallet with Starknet Wallet API 0.10.4, such as Ready or Xverse.
 
@@ -75,6 +75,20 @@ sncast --account dev invoke --network sepolia --contract-address <MARKET_ADDRESS
 
 STRK on Starknet is `0x04718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938d`.
 
+### Owner controls
+
+The owner set in the constructors can:
+
+- **Cap deposits.** `set_supply_cap` on SY. A cap at or below the current supply stops new deposits; withdrawals are not affected. Start low and raise it slowly.
+- **Pause the pool.** `set_paused` on Market stops swaps and new liquidity. Removing liquidity, redeeming PT and YT, and the offer board keep working.
+- **Set fees and the treasury.** `set_interest_fee_rate` on YT (20% at most) and `set_treasury` on YT and Market.
+
+```
+sncast --account dev invoke --network sepolia --contract-address <SY_ADDRESS> --function set_supply_cap --arguments '0'
+sncast --account dev invoke --network sepolia --contract-address <MARKET_ADDRESS> --function set_paused --arguments 'true'
+sncast --account dev invoke --network sepolia --contract-address <MARKET_ADDRESS> --function set_paused --arguments 'false'
+```
+
 ## App
 
 ```
@@ -91,7 +105,9 @@ Set the deployed addresses in `app/src/config.ts`:
 
 `DAPP_NAME` picks each user's shadow account. Do not change it once people use private mode.
 
-The app uses a public Sepolia RPC. To use your own, set `VITE_STARKNET_RPC_URL`. The xSTRK rate chart needs a node that answers calls at old blocks.
+The app uses a public Sepolia RPC. To use your own, set `VITE_STARKNET_RPC_URL`. The xSTRK rate chart needs a node that answers calls at old blocks, and the pool's swap fees need one that serves events.
+
+On a phone, open the site in a wallet app's own browser. When the app finds no wallet on a phone, it offers a link that opens the page in Xverse, and a button that copies the link for other wallets.
 
 `npm run build` type-checks and writes the site to `app/dist`.
 

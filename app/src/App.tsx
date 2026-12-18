@@ -24,11 +24,13 @@ import {
   disconnectWallet,
   isOnChain,
   lastWallet,
+  onPhone,
   rememberWallet,
   rescanWallets,
   switchChain,
   walletStore,
   watchWallet,
+  xverseBrowserLink,
   type Account,
   type Wallet,
 } from './lib/wallet';
@@ -431,14 +433,7 @@ export function App() {
       {dialog === 'wallets' && (
         <Sheet title="Connect a wallet" onClose={() => setDialog(null)}>
           {wallets.length === 0 ? (
-            <>
-              <p className="sheet-text">
-                No Starknet wallet found in this browser. On a phone, open this page in your wallet app's browser.
-              </p>
-              <button type="button" className="pill" onClick={rescanWallets}>
-                Look again
-              </button>
-            </>
+            <NoWallet />
           ) : (
             <ul className="choices">
               {wallets.map((w) => (
@@ -515,6 +510,7 @@ function Identity(props: {
               {formatUnits(pt, 2)} PT, {formatUnits(held?.yt ?? 0n, 2)} YT
             </span>
             <span>Yield {formatUnits(held?.claimable ?? 0n, 4)} xSTRK</span>
+            {props.pool?.paused && <span className="tag">Pool paused</span>}
           </div>
         </>
       ) : (
@@ -525,6 +521,7 @@ function Identity(props: {
           </div>
           <div className="identity-meta">
             {!props.pool && <span className="tag">Simulated</span>}
+            {props.pool?.paused && <span className="tag">Pool paused</span>}
             <span>{props.connected ? 'Nothing locked yet.' : 'Connect a wallet to lock it.'}</span>
           </div>
         </>
@@ -534,6 +531,36 @@ function Identity(props: {
         <p className="identity-note">Not linked to your wallet on-chain. Its balances and activity are public.</p>
       )}
     </section>
+  );
+}
+
+/** Shown when no wallet announced itself. On a phone, wallets are apps with their own browser. */
+function NoWallet() {
+  const [copied, setCopied] = useState(false);
+  const phone = onPhone();
+  return (
+    <>
+      <p className="sheet-text">
+        {phone
+          ? "No wallet in this browser. Open this page in your wallet app's browser: Xverse can open it from here, and in Ready or Braavos you can paste the link."
+          : 'No Starknet wallet found in this browser. Install a wallet extension such as Ready or Braavos, then look again.'}
+      </p>
+      <div className="sheet-actions">
+        {phone && (
+          <a className="pill accent" href={xverseBrowserLink()}>
+            Open in Xverse
+          </a>
+        )}
+        {phone && (
+          <button type="button" className="pill" onClick={() => void copyText(window.location.href).then(setCopied)}>
+            <IconCopy size={16} /> {copied ? 'Link copied' : 'Copy link'}
+          </button>
+        )}
+        <button type="button" className="pill" onClick={rescanWallets}>
+          Look again
+        </button>
+      </div>
+    </>
   );
 }
 
@@ -564,13 +591,15 @@ const KNOWN_ERRORS: [RegExp, string][] = [
   [/ZERO_BALANCE/, 'There was nothing to move to your private balance.'],
   [/NEGATIVE_DIFF/, 'This step took xSTRK out of the shadow account, so nothing went back to your private balance.'],
   [/INSUFFICIENT_BALANCE/, 'The shadow account does not hold enough for this.'],
+  [/Market: paused/, 'The pool is paused for now. Withdrawing liquidity still works.'],
+  [/(?:Market|Router|Board): slippage/, 'The price moved past your limit. Try again.'],
 ];
 
 function errorText(e: unknown): string {
   const text = e instanceof Error ? e.message : String(e);
   if (/reject|refus|abort|cancel|denied/i.test(text)) return CANCELLED;
   for (const [pattern, message] of KNOWN_ERRORS) if (pattern.test(text)) return message;
-  const reason = text.match(/'((?:SY|PT|YT|ERC20): [^']+)'/);
+  const reason = text.match(/'((?:SY|PT|YT|ERC20|Market|Router|Board): [^']+)'/);
   if (reason) return `${reason[1]}.`;
   return text.length > 200 ? `${text.slice(0, 200)}…` : text;
 }

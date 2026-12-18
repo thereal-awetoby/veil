@@ -267,8 +267,7 @@ pub fn calc_trade(
     }
 }
 
-/// Market state after a trade. `net_sy_to_account` is what actually moved, which can exceed
-/// the quoted cost when a buyer pays a fixed SY amount.
+/// Market state after a trade from `calc_trade`.
 pub fn apply_trade(
     state: MarketState,
     comp: PreCompute,
