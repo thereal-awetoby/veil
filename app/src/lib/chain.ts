@@ -1,5 +1,5 @@
 import { RpcProvider, hash, type Call } from 'starknet';
-import { MARKET_ADDRESS, ROUTER_ADDRESS, RPC_URL, YT_ADDRESS } from '../config';
+import { MARKET_ADDRESS, POOL_START_BLOCK, ROUTER_ADDRESS, RPC_URL, YT_ADDRESS } from '../config';
 import type { PoolState } from './amm';
 import { ONE } from './units';
 
@@ -361,6 +361,8 @@ const RATE_EVENT = hash.getSelectorFromName('ImpliedRateUpdated');
 export async function loadPoolActivity(pool: string, days: number, keep = 5): Promise<PoolActivity> {
   const latest = await head();
   const from = await blockNear(latest, latest.time - days * 86400);
+  // Nothing happened before the pool existed, so skip those blocks.
+  const fromBlock = Math.min(latest.block, Math.max(from.block, POOL_START_BLOCK));
   const swaps: (PoolTrade & { block: number | null })[] = [];
   const rates = new Map<string, bigint>();
   let lpFeesSy = 0n;
@@ -369,7 +371,7 @@ export async function loadPoolActivity(pool: string, days: number, keep = 5): Pr
   for (let page = 0; page < 20; page++) {
     const chunk = await provider.getEvents({
       address: pool,
-      from_block: { block_number: from.block },
+      from_block: { block_number: fromBlock },
       to_block: 'latest',
       keys: [[SWAP_EVENT, RATE_EVENT]],
       chunk_size: 500,
