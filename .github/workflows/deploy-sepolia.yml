@@ -470,6 +470,9 @@ jobs:
           except Exception as e:
               save()
               reason = str(e) if isinstance(e, Failure) else f'{type(e).__name__}: {e}'
+              detail = (getattr(e, 'output', '') or '').strip()
+              if detail:
+                  reason += '\n\nLast output from the command:\n' + detail[-1500:]
               summary(['## Veil deploy stopped', '', reason, '',
                        'Re-run this workflow to continue from where it stopped.' if out.get('deployer') else ''])
               annotate('error', 'Veil deploy stopped', reason)
