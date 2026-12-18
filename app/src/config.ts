@@ -22,6 +22,8 @@ export const CHAIN_ID = '0x534e5f5345504f4c4941';
 export const RPC_URL: string =
   import.meta.env.VITE_STARKNET_RPC_URL || 'https://starknet-sepolia-rpc.publicnode.com';
 export const EXPLORER_URL = 'https://sepolia.voyager.online';
+/** Where testers get free STRK. Leave empty on mainnet. */
+export const FAUCET_URL = 'https://faucet.starknet.io';
 
 /** STRK left unspent by Max, for network fees. */
 export const FEE_RESERVE = 10n ** 18n;

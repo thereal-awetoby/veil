@@ -308,6 +308,12 @@ h2 {
   color: var(--ash);
 }
 
+.identity-about {
+  display: block;
+  margin-top: 16px;
+  font-size: 14px;
+}
+
 .identity-note {
   max-width: 46ch;
   margin: 14px 0 0;
@@ -1147,6 +1153,17 @@ h2 {
 .facts.wide .fact {
   padding: 11px 0;
   border-top: 1px solid var(--line);
+}
+
+.hint {
+  margin: 14px 4px 0;
+  font-size: 14px;
+  color: var(--ash);
+}
+
+.hint a {
+  color: var(--accent);
+  font-weight: 500;
 }
 
 .offer-hint {

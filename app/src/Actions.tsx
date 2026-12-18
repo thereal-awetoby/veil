@@ -1,6 +1,6 @@
 import { useMemo, useState, type ChangeEvent, type ReactNode } from 'react';
 import type { Call, STRK20_ACTION } from 'starknet';
-import { FEE_RESERVE, SIMULATED_APY, SLIPPAGE_BPS } from './config';
+import { FAUCET_URL, FEE_RESERVE, NETWORK_NAME, SIMULATED_APY, SLIPPAGE_BPS } from './config';
 import {
   impliedApy,
   less,
@@ -311,6 +311,14 @@ function LockForm(p: ActionProps) {
         )}
       </dl>
       {problem && <p className="problem">{problem}</p>}
+      {FAUCET_URL && mode === 'public' && p.canSign && p.held && p.held.strk === 0n && p.held.xstrk === 0n && (
+        <p className="hint">
+          This wallet has no {NETWORK_NAME} STRK.{' '}
+          <a href={FAUCET_URL} target="_blank" rel="noreferrer">
+            Get free test STRK
+          </a>
+        </p>
+      )}
       <Primary p={p} label="Lock this rate" disabled={!ready} onClick={() => void submit()} />
       {!live && p.offers.length > 0 && (
         <button type="button" className="text-button offer-hint" onClick={p.showOffers}>

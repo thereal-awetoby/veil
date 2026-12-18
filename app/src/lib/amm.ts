@@ -173,7 +173,12 @@ export function quoteSellYt(s: PoolState, index: bigint, now: number, yt: bigint
 
 /** The pool's fixed rate as an APY fraction, e.g. 0.065. */
 export function impliedApy(s: PoolState): number {
-  return Number(exp(s.lastLnImpliedRate) - ONE) / 1e18;
+  return lnRateToApy(s.lastLnImpliedRate);
+}
+
+/** A yearly ln implied rate (18 decimals) as a yearly rate, e.g. ln(1.065) -> 0.065. */
+export function lnRateToApy(lnRate: bigint): number {
+  return Number(exp(lnRate) - ONE) / 1e18;
 }
 
 /** STRK per PT now, before fees and price impact. */
