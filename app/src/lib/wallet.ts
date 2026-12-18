@@ -21,9 +21,25 @@ export async function connectWallet(wallet: Wallet, silent: boolean): Promise<Ac
   return account;
 }
 
-export async function isOnChain(wallet: Wallet): Promise<boolean> {
-  const chainId = await walletV6.requestChainId(wallet);
-  return BigInt(chainId) === BigInt(CHAIN_ID);
+/** The wallet's network, as a chain id. Wallets send it as hex; a few send the name, like SN_SEPOLIA. */
+export async function walletChain(wallet: Wallet): Promise<bigint> {
+  const id = String(await walletV6.requestChainId(wallet)).trim();
+  if (/^(0x[0-9a-f]+|\d+)$/i.test(id)) return BigInt(id);
+  return BigInt('0x' + [...id].map((c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join(''));
+}
+
+export function isOurChain(id: bigint): boolean {
+  return id === BigInt(CHAIN_ID);
+}
+
+/** A name people know for a chain id: the two Starknet networks, else the id as text. */
+export function chainName(id: bigint): string {
+  let hex = id.toString(16);
+  if (hex.length % 2) hex = '0' + hex;
+  const text = (hex.match(/../g) ?? []).map((b) => String.fromCharCode(parseInt(b, 16))).join('');
+  if (text === 'SN_MAIN') return 'Starknet Mainnet';
+  if (text === 'SN_SEPOLIA') return 'Starknet Sepolia';
+  return /^[\x20-\x7e]+$/.test(text) ? text : `chain 0x${id.toString(16)}`;
 }
 
 export async function switchChain(wallet: Wallet): Promise<void> {
