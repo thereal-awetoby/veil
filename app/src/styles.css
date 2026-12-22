@@ -1,15 +1,30 @@
 /*
- * Veil. Dark only, in glass: frosted panes over a slow field of coloured light.
- * One accent at a time: lime while acting from the public wallet, lilac while acting
- * from the shadow account. The identity card is the one loud element.
+ * Veil. Dark only, in glass: frosted panes over a slow field of light in the logo's
+ * blue and silver. Buttons are white and highlights sky blue while acting from the public
+ * wallet; both turn lilac while acting from the shadow account. The identity card is the
+ * one loud element.
  */
+@font-face {
+  font-family: 'Bluu Next';
+  src: url('./fonts/bluunext-titling.woff2') format('woff2');
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Hanken Grotesk';
+  src: url('./fonts/hanken-grotesk.woff2') format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+}
+
 :root {
   color-scheme: dark;
-  --night: #05060b;
-  --bone: #f1f1ec;
-  --ash: #a9aca6;
-  --smoke: #6d706b;
-  --lime: #d4f25c;
+  --night: #03050b;
+  --bone: #eef2f8;
+  --ash: #afb9c8;
+  --smoke: #6d7787;
+  --sky: #a9cbff;
   --lilac: #b8a6f8;
   --ember: #ff8d63;
 
@@ -32,21 +47,26 @@
   --slate: var(--glass-inner);
   --slate-2: var(--glass-control);
 
-  --accent: var(--lime);
-  --accent-ink: #0d0f04;
-  --accent-wash: rgb(212 242 92 / 0.12);
+  /* Links, icons, rings and sliders take the accent; filled buttons take the action colour. */
+  --accent: var(--sky);
+  --accent-wash: rgb(169 203 255 / 0.12);
+  --action: var(--bone);
+  --action-ink: #06182c;
 
-  /* Chart colours by what they show, the same in both modes: the fixed rate and xSTRK. */
-  --series-fixed: #8fab1c;
-  --series-float: #338ced;
+  /* Chart colours by what they show, the same in both modes: the fixed rate in blue, xSTRK in silver. */
+  --series-fixed: #338ced;
+  --series-float: #b9c6da;
 
-  --font: 'Fira Sans', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  /* Bluu Next has one weight and is for large figures and titles only. */
+  --display: 'Bluu Next', Georgia, 'Times New Roman', serif;
+  --font: 'Hanken Grotesk', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
 }
 
 .app[data-mode='private'] {
   --accent: var(--lilac);
-  --accent-ink: #130e26;
   --accent-wash: rgb(184 166 248 / 0.14);
+  --action: var(--lilac);
+  --action-ink: #130e26;
 }
 
 /* Without a frosted backdrop, or when asked for less transparency, panes are solid. */
@@ -130,6 +150,7 @@ h2 {
 }
 
 .unit {
+  font-family: var(--font);
   font-size: 15px;
   font-weight: 400;
   letter-spacing: 0;
@@ -159,10 +180,10 @@ h2 {
 
 .app::before {
   background:
-    radial-gradient(38vmax 34vmax at 12% 10%, rgb(52 180 168 / 0.42), transparent 70%),
-    radial-gradient(42vmax 38vmax at 92% 32%, rgb(110 86 246 / 0.4), transparent 70%),
-    radial-gradient(34vmax 30vmax at 18% 78%, rgb(212 242 92 / 0.17), transparent 70%),
-    radial-gradient(48vmax 40vmax at 78% 100%, rgb(36 92 220 / 0.36), transparent 70%);
+    radial-gradient(44vmax 36vmax at 12% 10%, rgb(48 103 195 / 0.62), transparent 70%),
+    radial-gradient(52vmax 46vmax at 88% 38%, rgb(6 78 116 / 0.5), transparent 70%),
+    radial-gradient(46vmax 40vmax at 32% 88%, rgb(5 51 85 / 0.7), transparent 70%),
+    radial-gradient(40vmax 30vmax at 92% 92%, rgb(203 202 208 / 0.36), transparent 68%);
 }
 
 .app::after {
@@ -244,7 +265,7 @@ h2 {
   gap: 10px;
   height: 58px;
   margin: 8px -6px 12px;
-  padding: 0 9px 0 16px;
+  padding: 0 9px;
   border-radius: 29px;
   background-color: rgb(20 22 32 / 0.66);
   -webkit-backdrop-filter: var(--frost-bar);
@@ -254,19 +275,18 @@ h2 {
 .brand {
   flex: 1;
   display: flex;
-  flex-direction: column;
-  line-height: 1.05;
 }
 
-.wordmark {
-  font-size: 21px;
-  font-weight: 600;
-  letter-spacing: -0.02em;
-}
-
-.network {
-  font-size: 12px;
-  color: var(--ash);
+/* The logo: a white star on its own patch of blue and silver light, set into the bar's rounded end. */
+.logo {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background:
+    radial-gradient(90% 80% at 8% 0%, rgb(48 103 195 / 0.75), transparent 70%),
+    radial-gradient(70% 60% at 96% 104%, rgb(203 202 208 / 0.75), transparent 72%),
+    linear-gradient(#04182f, #053355);
+  fill: #fff;
 }
 
 .mode {
@@ -308,6 +328,17 @@ h2 {
 
 .mode-option:disabled {
   cursor: progress;
+}
+
+/* The narrowest phones have no room for the icons beside Connect. */
+@media (max-width: 359px) {
+  .mode-option {
+    padding: 0 11px;
+  }
+
+  .mode-option svg {
+    display: none;
+  }
 }
 
 .wallet-chip {
@@ -390,8 +421,9 @@ h2 {
   padding: 18px 20px 20px;
   border-radius: 30px;
   background:
-    radial-gradient(120% 130% at 0% 0%, rgb(212 242 92 / 0.2), transparent 58%),
-    linear-gradient(160deg, rgb(255 255 255 / 0.07), rgb(255 255 255 / 0.02)),
+    radial-gradient(120% 130% at 0% 0%, rgb(48 103 195 / 0.42), transparent 60%),
+    radial-gradient(100% 110% at 106% 112%, rgb(203 202 208 / 0.46), rgb(203 202 208 / 0.12) 36%, transparent 64%),
+    linear-gradient(rgb(5 30 58 / 0.55), rgb(5 30 58 / 0.55)),
     var(--glass);
 }
 
@@ -436,11 +468,11 @@ h2 {
 }
 
 .identity-figure {
-  margin-top: 2px;
-  font-size: 44px;
-  font-weight: 300;
-  line-height: 1.08;
-  letter-spacing: -0.025em;
+  margin-top: 4px;
+  font-family: var(--display);
+  font-size: 48px;
+  line-height: 1.06;
+  letter-spacing: -0.01em;
 }
 
 .identity-figure .unit {
@@ -680,9 +712,9 @@ h2 {
   border: 0;
   outline: none;
   background: transparent;
-  font-size: 34px;
-  font-weight: 300;
-  letter-spacing: -0.02em;
+  font-family: var(--display);
+  font-size: 36px;
+  letter-spacing: -0.01em;
 }
 
 .amount::placeholder {
@@ -747,9 +779,9 @@ h2 {
 
 .quote {
   margin: 4px 0 2px;
-  font-size: 30px;
-  font-weight: 300;
-  letter-spacing: -0.015em;
+  font-family: var(--display);
+  font-size: 32px;
+  letter-spacing: -0.01em;
 }
 
 .facts {
@@ -781,8 +813,8 @@ h2 {
   margin-top: 16px;
   border: 0;
   border-radius: 999px;
-  background: var(--accent);
-  color: var(--accent-ink);
+  background: var(--action);
+  color: var(--action-ink);
   font-size: 17px;
   font-weight: 500;
   box-shadow: none;
@@ -886,8 +918,8 @@ h2 {
 }
 
 .pill.accent {
-  background: var(--accent);
-  color: var(--accent-ink);
+  background: var(--action);
+  color: var(--action-ink);
   box-shadow: none;
 }
 
@@ -978,8 +1010,10 @@ h2 {
 
 .list-title {
   margin: 12px 0 2px;
-  font-size: 15px;
-  font-weight: 500;
+  font-family: var(--display);
+  font-size: 21px;
+  font-weight: 400;
+  line-height: 1.2;
 }
 
 .list-head {
@@ -1257,10 +1291,10 @@ h2 {
 
 .hero-figure {
   margin-top: 6px;
-  font-size: 40px;
-  font-weight: 300;
+  font-family: var(--display);
+  font-size: 42px;
   line-height: 1.1;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.01em;
 }
 
 .range-row {
@@ -1779,8 +1813,9 @@ h2 {
 }
 
 .sheet-head h2 {
-  font-size: 17px;
-  font-weight: 500;
+  font-family: var(--display);
+  font-size: 24px;
+  font-weight: 400;
 }
 
 .sheet-text {
@@ -1903,12 +1938,6 @@ h2 {
     display: inline;
   }
 
-  .brand {
-    flex-direction: row;
-    align-items: baseline;
-    gap: 10px;
-  }
-
   .scrim {
     align-items: center;
   }
@@ -1928,7 +1957,7 @@ h2 {
   .top {
     height: 64px;
     margin: 14px 0 22px;
-    padding: 0 12px 0 22px;
+    padding: 0 12px;
     border-radius: 32px;
   }
 
