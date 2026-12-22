@@ -7,6 +7,7 @@ import {
   less,
   lockedApy,
   ptForSy,
+  ptToAsk,
   quoteBuyPt,
   quoteSellPt,
   quoteSellYt,
@@ -46,6 +47,7 @@ import { lockFromPrivate, lockFromShadow, runInShadow, spendInShadow } from './l
 import {
   ONE,
   cleanAmount,
+  digitsFor,
   formatDate,
   formatPercent,
   formatRate,
@@ -96,6 +98,7 @@ export type ActionProps = {
   offers: Offer[] | null;
   /** Shows the offer board. */
   showOffers: () => void;
+  showPortfolio: () => void;
   /** The xSTRK rate over the last month, read once by the app. Null while it loads. */
   month: Month | 'failed' | null;
   /** What xSTRK earned over that month as a yearly rate. Null until it loads, or if it failed. */
@@ -182,8 +185,8 @@ function sources(p: ActionProps): Source[] {
   return list;
 }
 
-/** Spending from a source: picker state, amount, Max, and the SY it wraps into. */
-export function useSpend(p: ActionProps) {
+/** Spending from a source: picker state, amount, Max, and the SY it wraps into. Max keeps `reserve` STRK for the network fee. */
+export function useSpend(p: ActionProps, reserve = FEE_RESERVE) {
   const options = sources(p);
   const [sourceId, setSourceId] = useState(options[0].id);
   const [picking, setPicking] = useState(false);
@@ -192,7 +195,7 @@ export function useSpend(p: ActionProps) {
   const isStrk = source.symbol === 'STRK';
   const amount = parseUnits(text);
   const max =
-    source.balance === null ? null : isStrk ? (source.balance > FEE_RESERVE ? source.balance - FEE_RESERVE : 0n) : source.balance;
+    source.balance === null ? null : isStrk ? (source.balance > reserve ? source.balance - reserve : 0n) : source.balance;
   // xSTRK wraps 1:1. STRK is staked first: this uses the rate, the vault quote is taken on submit.
   const sy = amount === null ? 0n : isStrk ? (amount * ONE) / p.state.rate : amount;
   const strkValue = amount === null ? 0n : isStrk ? amount : (amount * p.state.rate) / ONE;
@@ -278,14 +281,14 @@ export function useSpend(p: ActionProps) {
   /** Types an amount worth `strk` STRK, in the token being paid with. */
   const fill = (strk: bigint) => setText(toInputText(isStrk ? strk : suggest((strk * ONE) / p.state.rate).value));
 
-  const feeNote = tight && <FeeNote />;
+  const feeNote = tight && <FeeNote reserve={reserve} />;
 
   return { source, isStrk, text, amount, sy, strkValue, problem, feeNote, box, sheet, exactSy, wrap, fill, clear: () => setText('') };
 }
 
 /** Said under the button, since the wallet has the last word on the fee. */
-export const FeeNote = () => (
-  <p className="hint">This leaves little or no STRK for the network fee. Max keeps {formatUnits(FEE_RESERVE, 0)} STRK back.</p>
+export const FeeNote = ({ reserve = FEE_RESERVE }: { reserve?: bigint }) => (
+  <p className="hint">This leaves little or no STRK for the network fee. Max keeps {formatUnits(reserve, 0)} STRK back.</p>
 );
 
 /* Lock */
@@ -320,7 +323,7 @@ function LockForm(p: ActionProps) {
   }, [pool, state.index, spend.sy]);
   // The pool stops selling PT near its limit. Past that, most of the deposit would come back.
   const capped = fill !== null && fill.pt > 0n && fill.used * 1000n < spend.sy * 999n;
-  const quote = fill && !capped ? less(fill.pt, SLIPPAGE_BPS.buyPt) : null;
+  const quote = fill && !capped ? ptToAsk(fill.pt, market.expiry, at) : null;
   const smallRate = useMemo(() => {
     if (!pool) return null;
     try {
@@ -337,6 +340,7 @@ function LockForm(p: ActionProps) {
   const pySplit = pyFromSy(spend.sy, state.index);
   const due = live ? (fits ? quote : 0n) : simulatedDue(pySplit, market.expiry, state.feeRate);
   const rate = live ? (fits ? lockRate : null) : SIMULATED_APY;
+  const digits = due > 0n ? digitsFor(due, spend.strkValue) : 2;
   const poolApy = pool ? impliedApy(pool) : null;
   // The same trade's rate without the slippage margin, to compare with `smallRate`.
   const tradeRate = fill && fits ? lockedApy(spend.strkValue, fill.pt, market.expiry, at) : null;
@@ -354,7 +358,7 @@ function LockForm(p: ActionProps) {
   const room = useMemo(() => {
     if (!tooLarge || !pool) return null;
     try {
-      const most = roomToLock(pool, state.index, state.rate, now(), SLIPPAGE_BPS.buyPt);
+      const most = roomToLock(pool, state.index, state.rate, now());
       const amount = suggest(most?.strk ?? 0n);
       return most && amount.value > 0n ? { ...amount, apy: most.apy } : null;
     } catch {
@@ -380,8 +384,8 @@ function LockForm(p: ActionProps) {
     const ok = await p.run('Lock', async () => {
       if (live && market.pool) {
         const [fresh, freshState, sy] = await Promise.all([loadPoolState(market.pool), loadMarketState(market), spend.exactSy()]);
-        const ptOut = less(ptForSy(fresh, freshState.index, now(), sy), SLIPPAGE_BPS.buyPt);
-        holdTo(ptOut, quote ?? 0n, SLIPPAGE_BPS.buyPt);
+        const ptOut = ptToAsk(ptForSy(fresh, freshState.index, now(), sy), market.expiry, now());
+        holdTo(ptOut, ptToAsk(quote ?? 0n, market.expiry, now()));
         return spend.wrap(holder, buyPtCalls(market, holder, spend.source.token, amount, ptOut));
       }
       if (spend.source.fromShadow) return { kind: 'private', actions: lockFromShadow(market, holder, amount) };
@@ -402,23 +406,31 @@ function LockForm(p: ActionProps) {
           {!live && <span className="tag">Simulated</span>}
         </div>
         <div className="quote">
-          {formatRounded(due, 2)} <span className="unit">STRK</span>
+          {formatRounded(due, digits)} <span className="unit">STRK</span>
         </div>
         <div className="box-line">
-          <span>{live ? `${formatRounded(due, 2)} PT, 1 STRK each at maturity` : `${formatRounded(pySplit, 2)} PT and ${formatRounded(pySplit, 2)} YT`}</span>
+          <span>{live ? `${formatRounded(due, digits)} PT, 1 STRK each at maturity` : `${formatRounded(pySplit, 2)} PT and ${formatRounded(pySplit, 2)} YT`}</span>
         </div>
       </div>
       <dl className="facts">
         <Fact term="Fixed rate">
           {rate !== null ? `${formatRate(rate)} a year` : spend.amount !== null && spend.amount > 0n ? '–' : 'Enter an amount'}
         </Fact>
-        {poolApy !== null ? (
+        {poolApy !== null && !state.expired ? (
           <Fact term="Pool rate, before fees and size">{formatRate(poolApy)} a year</Fact>
         ) : (
           <Fact term="Fee on yield">{formatPercent(state.feeRate)}</Fact>
         )}
       </dl>
       {problem && <p className="problem">{problem}</p>}
+      {state.expired && p.held && p.held.pt + p.held.lp + p.held.claimable > 0n && (
+        <p className="hint">
+          What you have here is ready.{' '}
+          <button type="button" className="text-button" onClick={p.showPortfolio}>
+            Take it out or lock it again
+          </button>
+        </p>
+      )}
       {room && (
         <Fits
           note={`Up to ${room.text} STRK locks ${formatRate(room.apy)} a year or more.`}
@@ -550,7 +562,7 @@ function BuyYt(p: ActionProps & { pool: PoolState }) {
     const ok = await p.run('Buy YT', async () => {
       const [fresh, freshState, sy] = await Promise.all([loadPoolState(pool), loadMarketState(market), spend.exactSy()]);
       const ytOut = less(ytForSy(fresh, freshState.index, now(), sy), SLIPPAGE_BPS.buyYt);
-      holdTo(ytOut, quote ?? 0n, SLIPPAGE_BPS.buyYt);
+      holdTo(ytOut, less(quote ?? 0n, SLIPPAGE_BPS.buyYt));
       return spend.wrap(holder, buyYtCalls(market, holder, spend.source.token, amount, ytOut));
     });
     if (ok) spend.clear();
@@ -616,7 +628,7 @@ function SellYt(p: ActionProps & { pool: PoolState }) {
     const ok = await p.run('Sell YT', async () => {
       const [fresh, freshState] = await Promise.all([loadPoolState(poolAddress), loadMarketState(market)]);
       const got = quoteSellYt(fresh, freshState.index, now(), amount);
-      holdTo(got, out ?? 0n, SLIPPAGE_BPS.sell);
+      holdTo(got, less(out ?? 0n, SLIPPAGE_BPS.sell));
       const minOut = less(got, SLIPPAGE_BPS.sell);
       const calls = sellYtCalls(market, holder, amount, minOut);
       return mode === 'private' ? { kind: 'private', actions: runInShadow(market, user, calls, keep) } : { kind: 'public', calls };
@@ -727,7 +739,7 @@ function SellPt(p: ActionProps & { pool: PoolState }) {
     const ok = await p.run('Sell PT', async () => {
       const [fresh, freshState] = await Promise.all([loadPoolState(poolAddress), loadMarketState(market)]);
       const got = quoteSellPt(fresh, freshState.index, now(), amount);
-      holdTo(got, out ?? 0n, SLIPPAGE_BPS.sell);
+      holdTo(got, less(out ?? 0n, SLIPPAGE_BPS.sell));
       const minOut = less(got, SLIPPAGE_BPS.sell);
       const calls = sellPtCalls(market, holder, amount, minOut);
       return mode === 'private' ? { kind: 'private', actions: runInShadow(market, user, calls, keep) } : { kind: 'public', calls };

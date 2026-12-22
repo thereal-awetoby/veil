@@ -18,9 +18,9 @@ export function answered<T>(request: Promise<T>): Promise<T> {
   return Promise.race([request, late]).finally(() => window.clearTimeout(timer));
 }
 
-/** Refuses a fresh quote more than `bps` below the one on screen. */
-export function holdTo(fresh: bigint, shown: bigint, bps: bigint) {
-  if (fresh * 10000n < shown * (10000n - bps)) throw new Stop(PRICE_MOVED);
+/** Refuses a fresh quote under `least`, which is what was on screen less the slippage limit. */
+export function holdTo(fresh: bigint, least: bigint) {
+  if (fresh < least) throw new Stop(PRICE_MOVED);
 }
 
 const KNOWN: [RegExp, string][] = [
@@ -52,6 +52,13 @@ function asText(data: unknown): string {
   } catch {
     return '';
   }
+}
+
+/** The same error in the wallet's or the node's own words, to send along with a question. */
+export function rawText(e: unknown): string {
+  const { name, code, message, data } = (e ?? {}) as Record<'name' | 'code' | 'message' | 'data', unknown>;
+  const parts = [name, code, message ?? asText(e), data === undefined ? '' : asText(data)];
+  return parts.filter((part) => part !== undefined && part !== '').map(String).join('\n').slice(0, 3000);
 }
 
 /** An error in plain words. */

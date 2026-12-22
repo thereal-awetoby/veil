@@ -46,6 +46,12 @@ export function formatRounded(value: bigint, digits = 2): string {
   return formatUnits(value + 10n ** BigInt(18 - digits) / 2n, digits);
 }
 
+/** Decimals to show an amount with beside another one: four when two would hide the difference. */
+export function digitsFor(amount: bigint, other: bigint): number {
+  const gap = amount > other ? amount - other : other - amount;
+  return gap > 0n && gap < ONE / 20n ? 4 : 2;
+}
+
 /** Like formatRounded, for sums that can be tiny but not nothing: "under 0.01". */
 export function formatSmall(value: bigint, digits = 2): string {
   const step = 10n ** BigInt(18 - digits);
@@ -80,6 +86,13 @@ export function formatDate(unixSeconds: number): string {
   });
 }
 
+/** A day and time on the reader's own clock: "18 Dec, 14:49". The year shows once it is not this one. */
+export function formatDay(unixSeconds: number): string {
+  const d = new Date(unixSeconds * 1000);
+  const year = d.getFullYear() === new Date().getFullYear() ? undefined : 'numeric';
+  return `${d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year })}, ${d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}`;
+}
+
 /** How long ago, in the largest whole unit: "4 min ago", "2 hours ago", "3 days ago". */
 export function formatAgo(unixSeconds: number): string {
   const seconds = Math.max(0, Math.floor(Date.now() / 1000 - unixSeconds));
@@ -111,7 +124,7 @@ export function formatRate(fraction: number): string {
   return `${percent === '-0.00' ? '0.00' : percent}%`;
 }
 
-/** A float with two decimals and thousands separators, for estimates. */
-export function formatFloat(value: number): string {
-  return value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+/** A float with thousands separators, for estimates. */
+export function formatFloat(value: number, digits = 2): string {
+  return value.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }

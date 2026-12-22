@@ -13,13 +13,13 @@ import {
   type ActionProps,
   type Tx,
 } from './Actions';
-import { FEE_RESERVE, SLIPPAGE_BPS } from './config';
-import { impliedApy, less, lockedApy, ptForSy, quoteBuyPt, quoteSellPt, type PoolState } from './lib/amm';
+import { FEE_RESERVE } from './config';
+import { impliedApy, lockedApy, ptForSy, ptToAsk, quoteBuyPt, quoteSellPt, type PoolState } from './lib/amm';
 import { apyToPrice, cancelCalls, fillCalls, fillCost, listCalls, loadOffers, priceToApy, type Offer } from './lib/board';
 import { toAddress } from './lib/chain';
 import { Stop } from './lib/errors';
 import { spendInShadow } from './lib/private';
-import { ONE, formatDate, formatRate, formatRounded, formatUnits, parseUnits, toInputText } from './lib/units';
+import { ONE, digitsFor, formatDate, formatRate, formatRounded, formatUnits, parseUnits, toInputText } from './lib/units';
 import { Sheet, TokenMark } from './ui';
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -47,9 +47,10 @@ export function Offers(p: ActionProps & { defaultApy: number }) {
   const others = offers.filter((o) => holder === null || o.maker !== holder);
 
   function cancel(offer: Offer) {
-    const shadow = p.holder;
-    if (!shadow) return;
-    void p.run('Cancel offer', async () => inHolder(p, shadow, cancelCalls(offer)));
+    const { holder: from, market } = p;
+    const { board } = market;
+    if (!from || !board) return;
+    void p.run('Cancel offer', async () => inHolder(p, from, cancelCalls(board, offer)));
   }
 
   const row = (offer: Offer, own: boolean) => {
@@ -156,7 +157,7 @@ export function TakeOffer(p: ActionProps & { offer: Offer; done: () => void; ini
       const sy = (cost * ONE) / state.rate;
       const bought = ptForSy(p.pool, state.index, now(), sy);
       if (bought === 0n || quoteBuyPt(p.pool, state.index, now(), bought) * 1000n < sy * 999n) return null;
-      return lockedApy(cost, less(bought, SLIPPAGE_BPS.buyPt), market.expiry, now());
+      return lockedApy(cost, ptToAsk(bought, market.expiry, now()), market.expiry, now());
     } catch {
       return null;
     }
@@ -169,13 +170,14 @@ export function TakeOffer(p: ActionProps & { offer: Offer; done: () => void; ini
 
   async function submit() {
     const holder = p.holder;
-    if (!holder || pt === 0n) return;
+    const { board } = market;
+    if (!holder || !board || pt === 0n) return;
     const ok = await p.run('Take offer', async () => {
       // Someone may have taken it, or part of it, since the list was read.
-      const left = (await loadOffers()).find((o) => o.id === offer.id)?.ptLeft ?? 0n;
+      const left = (await loadOffers(board)).find((o) => o.id === offer.id)?.ptLeft ?? 0n;
       if (left === 0n) throw new Stop('This offer is gone. Someone took it, or it was cancelled.');
       if (left < pt) throw new Stop(`This offer has ${formatUnits(left, 2)} PT left now. Enter a smaller amount.`);
-      const calls = fillCalls(market.strk, offer, pt);
+      const calls = fillCalls(board, market.strk, offer, pt);
       if (mode === 'public') return { kind: 'public', calls };
       // Paid from the private balance; the shadow account receives the PT.
       return { kind: 'private', actions: spendInShadow(holder, market.strk, fillCost(offer, pt), calls, false) };
@@ -196,7 +198,7 @@ export function TakeOffer(p: ActionProps & { offer: Offer; done: () => void; ini
       <QuoteBox
         label={`Due on ${formatDate(market.expiry)}`}
         amount={pt}
-        digits={2}
+        digits={pt > 0n ? digitsFor(pt, cost) : 2}
         unit="STRK"
         note={`${formatUnits(pt, 2)} PT for ${formatRounded(cost, 4)} STRK, 1 STRK each at maturity`}
       />
@@ -246,9 +248,10 @@ function ListPt(p: ActionProps & { defaultApy: number; done: () => void }) {
 
   async function submit() {
     const holder = p.holder;
-    if (!holder || amount === null) return;
+    const { board } = market;
+    if (!holder || !board || amount === null) return;
     const ok = await p.run('List PT', async () => {
-      const calls = listCalls(market.pt, amount, price);
+      const calls = listCalls(board, market.pt, amount, price);
       return mode === 'public' ? { kind: 'public', calls } : { kind: 'private', actions: spendInShadow(holder, market.pt, 0n, calls, true) };
     });
     if (ok) p.done();

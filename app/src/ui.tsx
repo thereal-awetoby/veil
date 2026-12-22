@@ -220,7 +220,7 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
-export function CopyButton({ text, label, done }: { text: string; label: string; done: string }) {
+export function CopyButton({ text, label, done, plain }: { text: string; label: string; done: string; plain?: boolean }) {
   const [state, setState] = useState<'copied' | 'refused' | null>(null);
   useEffect(() => {
     if (state === null) return;
@@ -228,8 +228,12 @@ export function CopyButton({ text, label, done }: { text: string; label: string;
     return () => window.clearTimeout(id);
   }, [state]);
   return (
-    <button type="button" className="pill" onClick={() => void copyText(text).then((ok) => setState(ok ? 'copied' : 'refused'))}>
-      <IconCopy size={16} /> <span aria-live="polite">{state === 'copied' ? done : state === 'refused' ? 'Copying is blocked' : label}</span>
+    <button
+      type="button"
+      className={plain ? 'text-button' : 'pill'}
+      onClick={() => void copyText(text).then((ok) => setState(ok ? 'copied' : 'refused'))}
+    >
+      {!plain && <IconCopy size={16} />} <span aria-live="polite">{state === 'copied' ? done : state === 'refused' ? 'Copying is blocked' : label}</span>
     </button>
   );
 }
