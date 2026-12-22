@@ -1,6 +1,7 @@
 import { useDeferredValue, useEffect, useMemo, useState, type ChangeEvent } from 'react';
 import { NumberField, type ActionProps } from './Actions';
 import { Chart } from './Chart';
+import { Maturities, type Choice } from './Markets';
 import { SIMULATED_APY, SLIPPAGE_BPS } from './config';
 import {
   breaksEvenAt,
@@ -88,7 +89,7 @@ const VIEWS: { id: View; label: string }[] = [
  * What an amount locks, before any of it is typed in the form: at every maturity, against holding
  * xSTRK, and as the amount grows. Works from what is put in or from what should come back.
  */
-export function Calculator(p: ActionProps & { every: ActionProps[]; choose: (yt: string) => void }) {
+export function Calculator(p: ActionProps & Choice) {
   const { market, state, pool, typed: inForm } = p;
   const [goal, setGoal] = useState(false);
   const [text, setText] = useState<string | null>(null);
@@ -155,34 +156,21 @@ export function Calculator(p: ActionProps & { every: ActionProps[]; choose: (yt:
         ))}
       </div>
       {view === 'maturity' && (
-        <ul className="choices terms" aria-live="polite">
-          {rows.map(({ m, answer, most }) => {
-            const on = m.market.yt === market.yt;
-            return (
-              <li key={m.market.yt}>
-                <button type="button" aria-pressed={on} className={on ? 'choice on' : 'choice'} onClick={() => p.choose(m.market.yt)}>
-                  <span className="choice-name">
-                    {formatSpan(m.market.expiry)}
-                    <span className="faint">{formatDate(m.market.expiry)}</span>
-                  </span>
-                  {answer ? (
-                    <span className="term-value">
-                      <span className="num">{formatRate(answer.apy)} a year</span>
-                      <span className="faint num">
-                        {goal ? `Lock ${formatRounded(answer.pay, 2)} STRK now` : `${formatRounded(answer.due, 2)} STRK, +${formatRounded(answer.due - answer.pay, 2)}`}
-                      </span>
-                    </span>
-                  ) : (
-                    <span className="term-value">
-                      <span className="num">–</span>
-                      <span className="faint">{missing(m, amount, most?.text ?? null)}</span>
-                    </span>
-                  )}
-                </button>
-              </li>
-            );
-          })}
-        </ul>
+        <Maturities
+          live
+          current={market.yt}
+          choose={p.choose}
+          options={rows.map(({ m, answer, most }) => ({
+            yt: m.market.yt,
+            expiry: m.market.expiry,
+            main: answer ? `${formatRate(answer.apy)} a year` : '–',
+            detail: !answer
+              ? missing(m, amount, most?.text ?? null)
+              : goal
+                ? `Lock ${formatRounded(answer.pay, 2)} STRK now`
+                : `${formatRounded(answer.due, 2)} STRK, +${formatRounded(answer.due - answer.pay, 2)}`,
+          }))}
+        />
       )}
       {view === 'hold' && <LockOrHold {...p} answer={here} amount={here?.pay ?? (goal ? 0n : amount)} />}
       {view === 'size' && (pool ? <BySize {...p} pool={pool} answer={here} use={(strk) => { setGoal(false); setText(toInputText(strk)); }} /> : <p className="fine">No pool yet.</p>)}

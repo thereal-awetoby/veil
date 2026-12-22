@@ -1,83 +1,120 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Fact, Primary, useSpend, type ActionProps } from './Actions';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { Fact, Owned, Primary, StaticToken, useSpend, type ActionProps } from './Actions';
 import { OPENING, SIMULATED_APY } from './config';
-import { impliedApy, quoteLock, type PoolState } from './lib/amm';
-import { isDeployed, loadMarketState, type Balances, type Market, type MarketState } from './lib/chain';
+import { impliedApy, quoteLock } from './lib/amm';
+import { isDeployed, loadMarketState, type Balances } from './lib/chain';
 import { Stop } from './lib/errors';
 import { leaveCalls, planLeave, type Left } from './lib/leave';
 import { LEAST_LIFE, firstDeposit, openCalls, shareOut, startingSplit, type Planned } from './lib/open';
-import { ONE, daysUntil, formatDate, formatPlain, formatRate, formatRounded, formatSpan, suggest, termName } from './lib/units';
+import { ONE, daysUntil, formatDate, formatPlain, formatRate, formatRounded, formatSpan, formatUnits, suggest, termName } from './lib/units';
+import { IconChevron, PairMark, Sheet, TokenMark } from './ui';
 
 const now = () => Math.floor(Date.now() / 1000);
 
-export const hasEnded = (m: Market, state?: MarketState) => state?.expired ?? m.expiry <= now();
+/** The maturities there are, and how to change to one. */
+export type Choice = { every: ActionProps[]; choose: (yt: string) => void };
 
-/** A row of maturities to choose from, by YT address, soonest first, with a note under each. */
-export function Maturities(props: {
-  options: { yt: string; expiry: number; ended?: boolean; note: string }[];
-  current: string;
-  choose: (yt: string) => void;
-  /** Shows the date as well, where nothing else on screen does. */
-  dated?: boolean;
-}) {
+/** What the list says beside each maturity: what an amount locks, the pool's own rate, or what is held there. */
+export type About = 'lock' | 'pool' | 'pt' | 'yt' | 'pair' | 'claim';
+
+export type Term = { yt: string; expiry: number; ended?: boolean; main: ReactNode; detail?: ReactNode };
+
+/** Maturities to choose one from, soonest first. */
+export function Maturities(props: { options: Term[]; current: string; choose: (yt: string) => void; live?: boolean }) {
   const options = [...props.options].sort((a, b) => a.expiry - b.expiry);
   return (
-    <div className={props.dated ? 'markets in-sheet' : 'markets'} role="group" aria-label="Maturity">
-      {options.map(({ yt, expiry, ended, note }) => (
-        <button
-          key={yt}
-          type="button"
-          aria-pressed={yt === props.current}
-          aria-label={`${ended ? '' : `${formatSpan(expiry)}, until `}${formatDate(expiry)}: ${note}`}
-          className={yt === props.current ? 'market-chip on' : 'market-chip'}
-          onClick={() => props.choose(yt)}
-        >
-          <span>{ended ? formatDate(expiry) : formatSpan(expiry)}</span>
-          {props.dated && !ended && <span className="market-chip-note">{formatDate(expiry)}</span>}
-          <span className="market-chip-note num">{note}</span>
-        </button>
-      ))}
-    </div>
+    <ul className="choices terms" aria-label="Maturities" aria-live={props.live ? 'polite' : undefined}>
+      {options.map(({ yt, expiry, ended, main, detail }) => {
+        const on = yt === props.current;
+        return (
+          <li key={yt}>
+            <button type="button" aria-pressed={on} className={on ? 'choice on' : 'choice'} onClick={() => props.choose(yt)}>
+              <span className="choice-name">
+                {ended ? 'Ended' : formatSpan(expiry)}
+                <span className="faint">{formatDate(expiry)}</span>
+              </span>
+              <span className="term-value">
+                <span className="num">{main}</span>
+                {detail && <span className="faint num">{detail}</span>}
+              </span>
+            </button>
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 
+function termOf(m: ActionProps, about: About, strk: bigint): Term {
+  const { market, state, pool, held } = m;
+  const term = (main: ReactNode, detail?: ReactNode): Term => ({ yt: market.yt, expiry: market.expiry, ended: state.expired, main, detail });
+  if (about === 'lock' || about === 'pool') {
+    if (state.expired) return term('–');
+    if (!pool) return term('–', 'No pool yet');
+    if (pool.paused) return term('–', 'Paused');
+    if (about === 'pool' || strk === 0n) return term(`${formatRate(impliedApy(pool))} a year`);
+    const quote = quoteLock(pool, state.index, state.rate, now(), (strk * ONE) / state.rate);
+    return quote
+      ? term(`${formatRate(quote.apy)} a year`, `${formatRounded(quote.due, 2)} STRK, +${formatRounded(quote.due - strk, 2)}`)
+      : term('–', 'Too large');
+  }
+  if (!held) return term('–');
+  const owns = {
+    pt: [held.pt, `${formatUnits(held.pt, 2)} PT`],
+    yt: [held.yt, `${formatUnits(held.yt, 2)} YT`],
+    pair: [held.pt < held.yt ? held.pt : held.yt, `${formatUnits(held.pt < held.yt ? held.pt : held.yt, 2)} of each`],
+    claim: [held.claimable, `${formatUnits(held.claimable, 4)} xSTRK`],
+  } as const;
+  const [amount, text] = owns[about];
+  return term(amount > 0n ? <Owned text={text} /> : <span className="faint">Nothing here</span>);
+}
+
 /**
- * One button for each maturity, with the rate it locks: for the amount typed in the form, or the
- * pool's own rate before there is one. Shown once there is more than one market.
+ * The maturity a form works with, as a small button beside the figure it decides, which opens the
+ * list of them. With nothing else to choose only the token shows, if the form has one.
  */
-export function MarketPicker(props: {
-  markets: Market[];
-  figures: Record<string, { state: MarketState; pool: PoolState | null }>;
-  current: Market;
-  choose: (yt: string) => void;
-  /** STRK typed in the form. */
-  amount: bigint;
-}) {
-  const { markets, figures, amount } = props;
-  const options = useMemo(
-    () =>
-      markets.map((m) => {
-        const shown = figures[m.yt];
-        const ended = hasEnded(m, shown?.state);
-        let note = 'Reading…';
-        if (ended) note = 'Ended';
-        else if (shown && !shown.pool) note = 'No pool yet';
-        else if (shown?.pool?.paused) note = 'Paused';
-        else if (shown?.pool) {
-          const { pool, state } = shown;
-          const quote = amount > 0n ? quoteLock(pool, state.index, state.rate, now(), (amount * ONE) / state.rate) : null;
-          note = amount === 0n ? formatRate(impliedApy(pool)) : quote ? formatRate(quote.apy) : 'Too large';
-        }
-        return { yt: m.yt, expiry: m.expiry, ended, note };
-      }),
-    [markets, figures, amount],
+export function MaturityButton(p: ActionProps & Choice & { about: About; token?: 'pt' | 'yt' | 'pair' }) {
+  const { market, state, every, about, token } = p;
+  const [open, setOpen] = useState(false);
+  // One that has ended is only of use to someone with something left in it.
+  const options = every.filter(
+    (m) => !m.state.expired || m.market.yt === market.yt || (m.held !== null && m.held.pt + m.held.lp + m.held.claimable > 0n),
   );
+  if (options.length < 2) {
+    if (!token) return null;
+    return token === 'pair' ? <StaticToken pair label="PT + YT" /> : <StaticToken kind={token} label={token.toUpperCase()} />;
+  }
+  const strk = p.typed;
+  const span = state.expired ? 'Ended' : formatSpan(market.expiry);
   return (
     <>
-      <Maturities options={options} current={props.current.yt} choose={props.choose} />
-      <p className="picker-note">
-        {amount > 0n ? `Yearly rate that ${formatPlain(amount)} STRK locks, after fees and size` : 'Yearly pool rate, before fees and size'}
-      </p>
+      <button
+        type="button"
+        className={token ? 'token-button' : 'token-button plain'}
+        onClick={() => setOpen(true)}
+        aria-label={`${span}${state.expired ? '' : ', until'} ${formatDate(market.expiry)}. Change the maturity`}
+      >
+        {token && (token === 'pair' ? <PairMark size={24} /> : <TokenMark kind={token} size={24} />)}
+        {span}
+        <IconChevron size={16} />
+      </button>
+      {open && (
+        <Sheet title="Maturity" onClose={() => setOpen(false)}>
+          {about === 'lock' && (
+            <p className="sheet-text">
+              {strk > 0n ? `What ${formatPlain(strk)} STRK locks at each, after fees and size.` : 'Each has its own pool and rate. These are before fees and size.'}
+            </p>
+          )}
+          <Maturities
+            options={options.map((m) => termOf(m, about, strk))}
+            current={market.yt}
+            choose={(yt) => {
+              setOpen(false);
+              p.choose(yt);
+            }}
+          />
+        </Sheet>
+      )}
     </>
   );
 }

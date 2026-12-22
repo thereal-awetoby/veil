@@ -427,67 +427,6 @@ h2 {
   }
 }
 
-/* One button for each maturity. Four fit across a phone, and more scroll sideways, out to its edges. */
-.markets {
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: minmax(78px, 1fr);
-  gap: 8px;
-  margin: 0 -16px;
-  padding: 2px 16px;
-  overflow-x: auto;
-  scrollbar-width: none;
-  scroll-snap-type: x proximity;
-  scroll-padding: 0 16px;
-}
-
-.markets::-webkit-scrollbar {
-  display: none;
-}
-
-.market-chip {
-  min-width: 0;
-  padding: 9px 6px 10px 11px;
-  border: 0;
-  border-radius: 18px;
-  background: var(--glass);
-  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.07);
-  color: var(--ash);
-  font-size: 14px;
-  font-weight: 500;
-  line-height: 1.3;
-  text-align: left;
-  white-space: nowrap;
-  cursor: pointer;
-  scroll-snap-align: start;
-}
-
-.market-chip.on {
-  background: var(--glass-control-on);
-  color: var(--bone);
-}
-
-.market-chip > span {
-  display: block;
-}
-
-.market-chip-note {
-  font-size: 13px;
-  font-weight: 400;
-  color: var(--ash);
-}
-
-.markets.in-sheet {
-  grid-auto-columns: minmax(112px, 1fr);
-  margin-bottom: 4px;
-}
-
-.picker-note {
-  margin: 7px 2px 0;
-  font-size: 12px;
-  color: var(--ash);
-}
-
 /* Identity: who is acting. Private mode draws a veil of fine threads down over it. */
 
 .identity {
@@ -850,7 +789,12 @@ h2 {
   border-radius: 999px;
   background: var(--glass-control);
   font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
+}
+
+.token-button.plain {
+  padding-left: 15px;
 }
 
 .token-static {
@@ -875,12 +819,27 @@ h2 {
   box-shadow: 0 0 0 1px rgb(255 255 255 / 0.08);
 }
 
+/* A figure with the button that decides it. As tall as the button, so nothing moves when one appears. */
+.quote-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  min-height: 46px;
+}
+
 .quote {
+  flex: 1 1 auto;
+  min-width: 0;
   margin: 4px 0 2px;
   font-family: var(--display);
   font-size: 32px;
   letter-spacing: -0.01em;
   overflow-wrap: anywhere;
+}
+
+.quote.long {
+  font-size: 26px;
 }
 
 .facts {
@@ -1232,6 +1191,10 @@ h2 {
   margin-bottom: 8px;
 }
 
+.list-head .token-button {
+  margin-top: 8px;
+}
+
 .fine.flush {
   margin: 4px 0 0;
 }
@@ -1442,10 +1405,6 @@ h2 {
 
 .bar-fill.fixed {
   background: var(--series-fixed);
-}
-
-.bar-fill.fixed.other {
-  opacity: 0.5;
 }
 
 .bar-fill.floating {
@@ -2638,7 +2597,6 @@ h2 {
   .grid {
     grid-template-columns: minmax(0, 1fr) 400px;
     grid-template-areas:
-      'picker action'
       'identity action'
       'calc action'
       'portfolio action'
@@ -2646,21 +2604,6 @@ h2 {
       'note action';
     gap: 0 28px;
     align-items: start;
-  }
-
-  .area-picker {
-    grid-area: picker;
-    margin-bottom: 16px;
-  }
-
-  .markets {
-    grid-auto-columns: minmax(118px, 1fr);
-    margin: 0;
-    padding: 0;
-  }
-
-  .market-chip {
-    padding-left: 15px;
   }
 
   .area-identity {

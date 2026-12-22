@@ -92,7 +92,7 @@ export function Portfolio({ every, retired, open, activity, ...p }: PortfolioPro
       </div>
     );
   }
-  // What comes due first is on top, as in the picker.
+  // What comes due first is on top.
   const running = every.filter((m) => !m.state.expired).sort((a, b) => a.market.expiry - b.market.expiry);
   const ended = every.filter((m) => m.state.expired && paysOut(m));
   const holding = running.filter(holdsAny);
