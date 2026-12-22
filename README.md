@@ -182,3 +182,5 @@ On a phone, open the site in a wallet app's own browser. When the app finds no w
 ## Licence
 
 `contracts/src/market_math.cairo`, `market.cairo` and `router.cairo` follow Pendle V2's market design and are GPL-3.0-or-later.
+
+The fonts in `app/src/fonts`, Bluu Next and Hanken Grotesk, are under the SIL Open Font License 1.1, in `OFL.txt` there.

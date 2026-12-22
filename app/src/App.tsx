@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActionPanel, type ActionSub, type ActionTab, type Mode, type PrivateBalances, type Run } from './Actions';
-import { APP_NAME, EXPLORER_URL, FAUCET_URL, NETWORK_NAME, PRIVATE_WALLET_API, SIMULATED_APY, YT_ADDRESS } from './config';
+import { EXPLORER_URL, FAUCET_URL, NETWORK_NAME, PRIVATE_WALLET_API, SIMULATED_APY, YT_ADDRESS } from './config';
 import { Calculator } from './Calculator';
 import { Market } from './Market';
 import { MoveNotice } from './Move';
@@ -41,7 +41,7 @@ import {
   type Account,
   type Wallet,
 } from './lib/wallet';
-import { IconChart, IconClose, IconCopy, IconEye, IconLock, IconOut, IconStack, IconVeil, Sheet, copyText } from './ui';
+import { IconChart, IconClose, IconCopy, IconEye, IconLock, IconOut, IconStack, IconVeil, Logo, Sheet, copyText } from './ui';
 
 type View = 'lock' | 'portfolio' | 'market';
 const VIEWS: { id: View; label: string; Icon: typeof IconLock }[] = [
@@ -412,8 +412,7 @@ export function App() {
     <div className="app" data-mode={mode}>
       <header className="top">
         <div className="brand">
-          <span className="wordmark">{APP_NAME}</span>
-          <span className="network">{NETWORK_NAME}</span>
+          <Logo />
         </div>
         <div className="mode" role="group" aria-label="Mode">
           <button
@@ -651,7 +650,9 @@ function Identity(props: {
                 {claimable > 0n && <span>Yield {formatUnits(claimable, 4)} xSTRK</span>}
               </>
             ) : (
-              <span>{props.connected ? 'Nothing locked yet.' : 'Connect a wallet to lock it.'}</span>
+              <span>
+                {props.connected ? 'Nothing locked yet.' : `Connect a wallet to lock it${FAUCET_URL ? ' on testnet' : ''}.`}
+              </span>
             )}
           </div>
         </>

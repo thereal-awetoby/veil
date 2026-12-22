@@ -1,5 +1,6 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { APP_NAME } from './config';
 
 type IconProps = { size?: number };
 
@@ -20,6 +21,16 @@ function Svg({ size = 20, children }: IconProps & { children: ReactNode }) {
     </svg>
   );
 }
+
+/** Veil's star. Four equal sweeps around a four-pointed star, on the disc styled as `.logo`. */
+export const Logo = () => (
+  <svg className="logo" viewBox="-24 -24 48 48" role="img" aria-label={APP_NAME}>
+    <path
+      fillRule="evenodd"
+      d="M-0.17 -14.41L6.08 -14.41A14.49 14.49 0 0 0 14.41 -0.17L14.41 6.08A14.49 14.49 0 0 0 0.17 14.41L-6.08 14.41A14.49 14.49 0 0 0 -14.41 0.17L-14.41 -6.08A14.49 14.49 0 0 0 -0.17 -14.41Z M0 -12.42A14.49 14.49 0 0 0 12.42 0A14.49 14.49 0 0 0 0 12.42A14.49 14.49 0 0 0 -12.42 0A14.49 14.49 0 0 0 0 -12.42Z"
+    />
+  </svg>
+);
 
 export const IconLock = (p: IconProps) => (
   <Svg {...p}>
