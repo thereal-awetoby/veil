@@ -5,10 +5,9 @@ import {
   fairSy,
   impliedApy,
   less,
-  lockedApy,
   ptForSy,
   ptToAsk,
-  quoteBuyPt,
+  quoteLock,
   quoteSellPt,
   quoteSellYt,
   roomToBuyYt,
@@ -19,6 +18,7 @@ import {
   ytBreakEven,
   ytCost,
   ytForSy,
+  type LockQuote,
   type PoolState,
 } from './lib/amm';
 import {
@@ -58,6 +58,7 @@ import {
   toInputText,
 } from './lib/units';
 import { TakeOffer } from './Offers';
+import { PrivateStart, type Added } from './Private';
 import { IconArrowDown, IconChevron, PairMark, Sheet, TokenMark, glide, type TokenKind } from './ui';
 
 export type Mode = 'public' | 'private';
@@ -109,6 +110,20 @@ export type ActionProps = {
   elsewhere: string | null;
   /** Opens the notes on what private mode hides. */
   explainPrivacy: () => void;
+  /** STRK typed in the Lock form. The picker and the calculator follow it. */
+  typed: bigint;
+  setTyped: (strk: bigint) => void;
+  /** An amount the calculator sent to the Lock form, in STRK, until the form has taken it. */
+  sent: bigint | null;
+  takeSent: () => void;
+  /** Puts an amount of STRK in the Lock form of a market and shows it. */
+  lockAmount: (strk: bigint, yt: string) => void;
+  /** What this page last added to the private balance. Locking the same amount would show who added it. */
+  added: Added | null;
+  noteAdded: (added: Added) => void;
+  /** Amounts are blurred, for looking at this with others around. */
+  hidden: boolean;
+  setHidden: (hidden: boolean) => void;
 };
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -216,7 +231,7 @@ export function useSpend(p: ActionProps, reserve = FEE_RESERVE) {
       side={
         p.user
           ? [
-              source.balance === null ? unread : `${source.where} ${formatUnits(source.balance, 2)}`,
+              source.balance === null ? unread : <Owned key="has" text={`${source.where} ${formatUnits(source.balance, 2)}`} />,
               source.balance === null && p.mode === 'private' ? (
                 <button key="show" type="button" className="text-button" disabled={p.readingPrivate} onClick={p.showPrivate}>
                   Show
@@ -258,7 +273,7 @@ export function useSpend(p: ActionProps, reserve = FEE_RESERVE) {
                 {o.symbol}
                 <span className="faint">{o.where}</span>
               </span>
-              <span className="num">{o.balance !== null ? formatUnits(o.balance, 2) : p.mode === 'private' ? 'Hidden' : p.user ? '…' : ''}</span>
+              <span className="num own">{o.balance !== null ? formatUnits(o.balance, 2) : p.mode === 'private' ? 'Hidden' : p.user ? '…' : ''}</span>
             </button>
           </li>
         ))}
@@ -282,8 +297,10 @@ export function useSpend(p: ActionProps, reserve = FEE_RESERVE) {
   const fill = (strk: bigint) => setText(toInputText(isStrk ? strk : suggest((strk * ONE) / p.state.rate).value));
 
   const feeNote = tight && <FeeNote reserve={reserve} />;
+  /** Types an amount of the token being paid with. */
+  const put = (value: bigint) => setText(toInputText(value));
 
-  return { source, isStrk, text, amount, sy, strkValue, problem, feeNote, box, sheet, exactSy, wrap, fill, clear: () => setText('') };
+  return { source, isStrk, text, amount, sy, strkValue, problem, feeNote, box, sheet, exactSy, wrap, fill, put, clear: () => setText('') };
 }
 
 /** Said under the button, since the wallet has the last word on the fee. */
@@ -293,7 +310,10 @@ export const FeeNote = ({ reserve = FEE_RESERVE }: { reserve?: bigint }) => (
 
 /* Lock */
 
-/** An amount that fits, when the one typed does not. */
+/** Within a hundredth of each other. */
+const near = (a: bigint, b: bigint) => (a > b ? a - b : b - a) * 100n <= b;
+
+/** An amount to use instead of the one typed. */
 function Fits(props: { note: string; label: string; use: () => void }) {
   return (
     <p className="hint">
@@ -305,54 +325,99 @@ function Fits(props: { note: string; label: string; use: () => void }) {
   );
 }
 
+/** The rate an amount locks beside the pool's own, and where the difference goes. */
+function RateParts({ quote }: { quote: LockQuote }) {
+  const [open, setOpen] = useState(false);
+  // In hundredths of a percent, as they show. Size takes the rounding, so the lines add up.
+  const shown = (v: number) => Math.round(v * 10_000);
+  const [pool, apy, fee, held] = [quote.pool, quote.apy, quote.fee, quote.held].map(shown);
+  const size = pool - apy - fee - held;
+  const text = (v: number) => formatRate(v / 10_000);
+  // With the xSTRK rate under its high, PT is cheaper than the pool's rate says. Then there is nothing to take apart.
+  const whole = fee >= 0 && held >= 0 && size >= -1;
+  const parts = [
+    { id: 'size', name: 'Size of this lock', value: Math.max(0, size) },
+    { id: 'fee', name: 'Pool fee', value: fee },
+    { id: 'held', name: 'Kept back, returned as xSTRK', value: held },
+  ];
+  return (
+    <div className="rate-parts">
+      <dl className="facts">
+        <Fact term="Fixed rate">{text(apy)} a year</Fact>
+      </dl>
+      {whole && (
+        <>
+          <div className="part-bar" aria-hidden="true">
+            <span className="part locked" style={{ flexGrow: apy }} />
+            {parts.map((part) => part.value > 0 && <span key={part.id} className={`part ${part.id}`} style={{ flexGrow: part.value }} />)}
+          </div>
+          <div className="part-line">
+            <span>Pool rate {text(pool)}</span>
+            <button type="button" className="text-button" aria-expanded={open} onClick={() => setOpen(!open)}>
+              {open ? 'Hide' : `Where the other ${text(pool - apy)} goes`}
+            </button>
+          </div>
+          {open && (
+            <>
+              <dl className="facts parts">
+                {parts.map((part) => (
+                  <div key={part.id} className="fact">
+                    <dt>
+                      <span className={`part-dot ${part.id}`} aria-hidden="true" />
+                      {part.name}
+                    </dt>
+                    <dd>{text(part.value)}</dd>
+                  </div>
+                ))}
+              </dl>
+              <p className="fine">
+                Smaller locks move the price less. A little is kept back so the lock still goes through if the price moves
+                while you sign, and what the pool does not need of it comes back to you.
+              </p>
+            </>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
 function LockForm(p: ActionProps) {
   const { market, state, mode, pool } = p;
   const spend = useSpend(p);
+  const { fill, put, strkValue } = spend;
   const live = pool !== null;
   const at = now();
 
-  // With a pool: buy PT outright. Without: split into PT + YT and show a simulated rate.
-  const fill = useMemo(() => {
-    if (!pool || spend.sy === 0n) return null;
-    try {
-      const pt = ptForSy(pool, state.index, now(), spend.sy);
-      return { pt, used: quoteBuyPt(pool, state.index, now(), pt) };
-    } catch {
-      return null;
-    }
-  }, [pool, state.index, spend.sy]);
-  // The pool stops selling PT near its limit. Past that, most of the deposit would come back.
-  const capped = fill !== null && fill.pt > 0n && fill.used * 1000n < spend.sy * 999n;
-  const quote = fill && !capped ? ptToAsk(fill.pt, market.expiry, at) : null;
-  const smallRate = useMemo(() => {
-    if (!pool) return null;
-    try {
-      return smallLockApy(pool, state.index, state.rate, now());
-    } catch {
-      return null;
-    }
-  }, [pool, state.index, state.rate]);
+  // The picker and the calculator show what this amount locks elsewhere, until the form is left.
+  useEffect(() => p.setTyped(strkValue), [strkValue]);
+  useEffect(() => () => p.setTyped(0n), []);
+  useEffect(() => {
+    if (p.sent === null) return;
+    fill(p.sent);
+    p.takeSent();
+  }, [p.sent]);
 
-  const lockRate = quote ? lockedApy(spend.strkValue, quote, market.expiry, at) : null;
-  // Near its limit the pool sells PT for about 1 STRK, which locks nothing.
-  const fits = quote !== null && lockRate !== null && lockRate > 0;
+  // With a pool: buy PT outright. Without: split into PT + YT and show a simulated rate.
+  const quote = useMemo(
+    () => (pool ? quoteLock(pool, state.index, state.rate, now(), spend.sy) : null),
+    [pool, state.index, state.rate, spend.sy],
+  );
+  const smallRate = pool && !state.expired ? smallLockApy(pool, state.index, state.rate, at) : null;
 
   const pySplit = pyFromSy(spend.sy, state.index);
-  const due = live ? (fits ? quote : 0n) : simulatedDue(pySplit, market.expiry, state.feeRate);
-  const rate = live ? (fits ? lockRate : null) : SIMULATED_APY;
-  const digits = due > 0n ? digitsFor(due, spend.strkValue) : 2;
+  const due = live ? (quote?.due ?? 0n) : simulatedDue(pySplit, market.expiry, state.feeRate);
+  const rate = live ? (quote?.apy ?? null) : SIMULATED_APY;
+  const digits = due > 0n ? digitsFor(due, strkValue) : 2;
   const poolApy = pool ? impliedApy(pool) : null;
-  // The same trade's rate without the slippage margin, to compare with `smallRate`.
-  const tradeRate = fill && fits ? lockedApy(spend.strkValue, fill.pt, market.expiry, at) : null;
 
   let problem: string | null = null;
   if (state.expired) problem = 'This market has matured. Locking is closed.';
   else if (pool?.paused) problem = 'The pool is paused for now, so locking is closed.';
   else if (spend.amount !== null && spend.amount > 0n) {
     problem = spend.problem;
-    if (problem === null && live && !fits) problem = TOO_LARGE;
+    if (problem === null && live && !quote) problem = TOO_LARGE;
   }
-  const moved = problem === null && tradeRate !== null && smallRate !== null && smallRate - tradeRate > 0.005;
   // When the pool cannot take the amount, say what it can take at a rate worth having.
   const tooLarge = problem === TOO_LARGE;
   const room = useMemo(() => {
@@ -376,6 +441,14 @@ function LockForm(p: ActionProps) {
   const offerBeats = beatBy !== null && beatBy > 0.0001;
   const ready = p.canSign && !!p.holder && spend.amount !== null && spend.amount > 0n && problem === null;
 
+  // The same amount in and out of the privacy pool points from one to the other.
+  const { added } = p;
+  const matches =
+    mode === 'private' && added !== null && spend.amount !== null && !spend.source.fromShadow && problem === null
+      ? toAddress(added.token) === toAddress(spend.source.token) && near(spend.amount, added.amount)
+      : false;
+  const other = matches && spend.amount !== null ? suggest((spend.amount * 93n) / 100n) : null;
+
   async function submit() {
     const holder = p.holder;
     const user = p.user;
@@ -385,7 +458,7 @@ function LockForm(p: ActionProps) {
       if (live && market.pool) {
         const [fresh, freshState, sy] = await Promise.all([loadPoolState(market.pool), loadMarketState(market), spend.exactSy()]);
         const ptOut = ptToAsk(ptForSy(fresh, freshState.index, now(), sy), market.expiry, now());
-        holdTo(ptOut, ptToAsk(quote ?? 0n, market.expiry, now()));
+        holdTo(ptOut, ptToAsk(quote?.due ?? 0n, market.expiry, now()));
         return spend.wrap(holder, buyPtCalls(market, holder, spend.source.token, amount, ptOut));
       }
       if (spend.source.fromShadow) return { kind: 'private', actions: lockFromShadow(market, holder, amount) };
@@ -398,6 +471,7 @@ function LockForm(p: ActionProps) {
 
   return (
     <>
+      {mode === 'private' && <PrivateStart {...p} />}
       {spend.box('You lock')}
       <Joint />
       <div className="box quiet">
@@ -412,17 +486,28 @@ function LockForm(p: ActionProps) {
           <span>{live ? `${formatRounded(due, digits)} PT, 1 STRK each at maturity` : `${formatRounded(pySplit, 2)} PT and ${formatRounded(pySplit, 2)} YT`}</span>
         </div>
       </div>
-      <dl className="facts">
-        <Fact term="Fixed rate">
-          {rate !== null ? `${formatRate(rate)} a year` : spend.amount !== null && spend.amount > 0n ? '–' : 'Enter an amount'}
-        </Fact>
-        {poolApy !== null && !state.expired ? (
-          <Fact term="Pool rate, before fees and size">{formatRate(poolApy)} a year</Fact>
-        ) : (
-          <Fact term="Fee on yield">{formatPercent(state.feeRate)}</Fact>
-        )}
-      </dl>
+      {quote && !state.expired ? (
+        <RateParts quote={quote} />
+      ) : (
+        <dl className="facts">
+          <Fact term="Fixed rate">
+            {rate !== null ? `${formatRate(rate)} a year` : spend.amount !== null && spend.amount > 0n ? '–' : 'Enter an amount'}
+          </Fact>
+          {poolApy !== null && !state.expired ? (
+            <Fact term="Pool rate, before fees and size">{formatRate(poolApy)} a year</Fact>
+          ) : (
+            <Fact term="Fee on yield">{formatPercent(state.feeRate)}</Fact>
+          )}
+        </dl>
+      )}
       {problem && <p className="problem">{problem}</p>}
+      {other && other.value > 0n && (
+        <Fits
+          note="You just added this amount to your private balance, so the two are easy to match."
+          label={`${other.text} ${spend.source.symbol}`}
+          use={() => put(other.value)}
+        />
+      )}
       {state.expired && p.held && p.held.pt + p.held.lp + p.held.claimable > 0n && (
         <p className="hint">
           What you have here is ready.{' '}
@@ -447,7 +532,6 @@ function LockForm(p: ActionProps) {
         </p>
       )}
       <Primary p={p} label="Lock this rate" typed={spend.text} disabled={!ready} onClick={() => void submit()} />
-      {moved && <p className="hint">This amount moves the pool's rate. Smaller amounts lock closer to the pool rate.</p>}
       {spend.feeNote}
       {!live && offers.length > 0 && (
         <button type="button" className="text-button offer-hint" onClick={p.showOffers}>
@@ -692,7 +776,7 @@ export const underText = (under: number) =>
 export function heldSide(p: ActionProps, word: string, held: bigint | undefined, setText: (text: string) => void): ReactNode[] {
   if (!p.user) return [];
   if (held === undefined) return ['Reading your balance…'];
-  return [`${word} ${formatUnits(held, 2)}`, <MaxButton key="max" onClick={() => setText(toInputText(held))} />];
+  return [<Owned key="has" text={`${word} ${formatUnits(held, 2)}`} />, <MaxButton key="max" onClick={() => setText(toInputText(held))} />];
 }
 
 /* Exit: sell PT to the pool, or redeem */
@@ -880,6 +964,9 @@ export function AmountBox(props: {
   );
 }
 
+/** An amount of the person's own, which can be hidden. */
+export const Owned = ({ text }: { text: string }) => <span className="own">{text}</span>;
+
 /** A number typed by hand. It always shows the number it is read as, however it was typed or pasted. */
 export function NumberField(props: { label: string; text: string; setText: (text: string) => void }) {
   const digits = props.text.length;
@@ -1043,7 +1130,7 @@ export function Primary(props: {
   );
 }
 
-export function Fact(props: { term: string; children: ReactNode }) {
+export function Fact(props: { term: ReactNode; children: ReactNode }) {
   return (
     <div className="fact">
       <dt>{props.term}</dt>

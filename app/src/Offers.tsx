@@ -14,7 +14,7 @@ import {
   type Tx,
 } from './Actions';
 import { FEE_RESERVE } from './config';
-import { impliedApy, lockedApy, ptForSy, ptToAsk, quoteBuyPt, quoteSellPt, type PoolState } from './lib/amm';
+import { impliedApy, quoteLock, quoteSellPt, smallLockApy } from './lib/amm';
 import { apyToPrice, cancelCalls, fillCalls, fillCost, listCalls, loadOffers, priceToApy, type Offer } from './lib/board';
 import { toAddress } from './lib/chain';
 import { Stop } from './lib/errors';
@@ -24,24 +24,13 @@ import { Sheet, TokenMark } from './ui';
 
 const now = () => Math.floor(Date.now() / 1000);
 
-/** The rate a very small lock gets from the pool: its rate after fees, before size moves it. */
-export function poolSmallRate(pool: PoolState | null, rate: bigint, index: bigint, expiry: number): number | null {
-  if (!pool) return null;
-  try {
-    const sy = ONE / 1000n;
-    return lockedApy((sy * rate) / ONE, ptForSy(pool, index, now(), sy), expiry, now());
-  } catch {
-    return null;
-  }
-}
-
 /** Fixed-price PT listed by holders: the way to a fixed rate when the pool is thin. */
 export function Offers(p: ActionProps & { defaultApy: number }) {
   const [taking, setTaking] = useState<Offer | null>(null);
   const [listing, setListing] = useState(false);
   const holder = p.holder ? toAddress(p.holder) : null;
   const at = now();
-  const pool = poolSmallRate(p.pool, p.state.rate, p.state.index, p.market.expiry);
+  const pool = p.pool && !p.state.expired ? smallLockApy(p.pool, p.state.index, p.state.rate, at) : null;
   const offers = p.offers ?? [];
   const mine = offers.filter((o) => holder !== null && o.maker === holder);
   const others = offers.filter((o) => holder === null || o.maker !== holder);
@@ -64,7 +53,7 @@ export function Offers(p: ActionProps & { defaultApy: number }) {
             {formatRate(apy)} <span className="unit">a year</span>
             {beats && <span className="tag">Beats the pool</span>}
           </span>
-          <span className="faint">
+          <span className={own ? 'faint own' : 'faint'}>
             {formatUnits(offer.ptLeft, 2)} PT at {formatUnits(offer.price, 4)} STRK, {formatRounded(fillCost(offer, offer.ptLeft), 2)} STRK for all
           </span>
         </div>
@@ -151,17 +140,10 @@ export function TakeOffer(p: ActionProps & { offer: Offer; done: () => void; ini
   const apy = priceToApy(offer.price, market.expiry, at);
 
   // What the pool gives for the same STRK, to compare.
-  const poolApy = useMemo(() => {
-    if (!p.pool || cost === 0n || state.expired) return null;
-    try {
-      const sy = (cost * ONE) / state.rate;
-      const bought = ptForSy(p.pool, state.index, now(), sy);
-      if (bought === 0n || quoteBuyPt(p.pool, state.index, now(), bought) * 1000n < sy * 999n) return null;
-      return lockedApy(cost, ptToAsk(bought, market.expiry, now()), market.expiry, now());
-    } catch {
-      return null;
-    }
-  }, [p.pool, cost, state.expired, state.rate, state.index, market.expiry]);
+  const poolApy = useMemo(
+    () => (p.pool && !state.expired ? (quoteLock(p.pool, state.index, state.rate, now(), (cost * ONE) / state.rate)?.apy ?? null) : null),
+    [p.pool, cost, state.expired, state.rate, state.index],
+  );
 
   let problem: string | null = null;
   if (amount !== null && amount > 0n && pt === 0n) problem = 'Too little to buy any PT at this price.';

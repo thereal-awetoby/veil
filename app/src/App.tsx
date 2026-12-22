@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { STRK20_ACTION } from 'starknet';
 import { ActionPanel, Fact, type ActionProps, type ActionSub, type ActionTab, type Mode, type PrivateBalances, type Run } from './Actions';
 import { EXPLORER_URL, FAUCET_URL, MARKETS, NETWORK_NAME, PRIVATE_WALLET_API, SIMULATED_APY } from './config';
 import { Calculator } from './Calculator';
@@ -7,7 +8,8 @@ import { Market } from './Market';
 import { MarketPicker } from './Markets';
 import { MoveNotice, useRetired } from './Move';
 import { Portfolio } from './Portfolio';
-import { impliedApy, type PoolState } from './lib/amm';
+import type { Added } from './Private';
+import { impliedApy, quoteLock, type PoolState } from './lib/amm';
 import { loadOffers, worthShowing, type Offer } from './lib/board';
 import {
   Reverted,
@@ -26,7 +28,7 @@ import {
 import { CANCELLED, Stop, answered, errorText, rawText } from './lib/errors';
 import { isPlanned } from './lib/open';
 import { offersPrivate, readPrivateBalances, resolveShadow, walletApi, type Shadow } from './lib/private';
-import { formatDate, formatRate, formatUnits, shortAddress } from './lib/units';
+import { ONE, formatDate, formatPlain, formatRate, formatUnits, shortAddress } from './lib/units';
 import {
   connectWallet,
   disconnectWallet,
@@ -44,7 +46,8 @@ import {
   type Account,
   type Wallet,
 } from './lib/wallet';
-import { CopyButton, IconChart, IconClose, IconEye, IconLock, IconOut, IconStack, IconVeil, Logo, Sheet, glide } from './ui';
+import { hidesAmounts, keepHidden, keepUnderWay, linkOf, takeUnderWay } from './lib/session';
+import { CopyButton, IconCheck, IconChart, IconClose, IconEye, IconLock, IconOut, IconStack, IconVeil, Logo, Sheet, glide } from './ui';
 
 type View = 'lock' | 'portfolio' | 'market';
 const VIEWS: { id: View; label: string; Icon: typeof IconLock }[] = [
@@ -70,6 +73,8 @@ type Flow = {
   mode: Mode;
   stage: 'wallet' | 'network';
   started: number;
+  /** For a private transaction, what the chain will show of it. */
+  shows?: string;
   /** Stops waiting for the wallet and frees the forms. */
   drop: () => void;
 };
@@ -80,6 +85,8 @@ type Status = {
   flow?: Flow;
   /** What to send along when asking for help: the wallet and the error in its own words. */
   details?: string;
+  /** Offers the Portfolio, where the result is. */
+  portfolio?: boolean;
 };
 type Dialog = 'wallets' | 'account' | 'no-private' | 'about' | 'privacy' | null;
 
@@ -123,6 +130,17 @@ export function App() {
   const [status, setStatus] = useState<Status | null>(null);
   const [activity, setActivity] = useState<Activity[]>([]);
   const nextId = useRef(1);
+  /** The large view of a private transaction. Closing it leaves the small one. */
+  const [large, setLarge] = useState(true);
+
+  // Shared by the Lock form, the picker and the calculator. The form does not wait for the others to follow.
+  const [typed, setTypedNow] = useState(0n);
+  const setTyped = useCallback((strk: bigint) => startTransition(() => setTypedNow(strk)), []);
+  const [sent, setSent] = useState<bigint | null>(null);
+  const [added, setAdded] = useState<Added | null>(null);
+  const [hidden, setHidden] = useState(hidesAmounts);
+  /** The maturity in the page's address when it opened. */
+  const linked = useRef(window.location.hash.slice(1));
 
   // Confirmations and cancellations clear themselves; errors and pending notes stay until dismissed.
   useEffect(() => {
@@ -133,12 +151,61 @@ export function App() {
 
   const user = account?.address ?? null;
   const holder = mode === 'private' ? (shadow?.address ?? null) : user;
-  const market = markets.find((m) => m.yt === picked) ?? firstOpen(markets);
+  const market =
+    markets.find((m) => m.yt === picked) ??
+    markets.find((m) => linkOf(m.expiry) === linked.current && m.expiry * 1000 > Date.now()) ??
+    firstOpen(markets);
   // The retired deployment moves to the market that opens by default, whichever is on screen.
   const home = firstOpen(markets);
   const retired = useRetired(home, holder);
 
   useEffect(() => walletStore.subscribe((next) => setWallets([...next])), []);
+
+  /** Puts a market on screen, and in the page's address so a reload comes back to it. */
+  const pick = useCallback(
+    (yt: string) => {
+      setPicked(yt);
+      const chosen = markets.find((m) => m.yt === yt);
+      if (!chosen) return;
+      const { pathname, search } = window.location;
+      try {
+        window.history.replaceState(null, '', chosen === firstOpen(markets) ? pathname + search : `#${linkOf(chosen.expiry)}`);
+      } catch {
+        // Some wallet browsers do not allow it. The choice still holds until a reload.
+      }
+    },
+    [markets],
+  );
+
+  // A transaction that was under way when the page last went, which happens on phones while the wallet is in front.
+  useEffect(() => {
+    const tx = takeUnderWay();
+    if (!tx) return;
+    const { label, hash, mode: txMode } = tx;
+    if (!hash) {
+      setStatus({
+        tone: 'info',
+        text: `This page reloaded while “${label}” was still in your wallet. Look in your Portfolio${txMode === 'private' ? ' in private mode' : ''} before you try it again.`,
+      });
+      return;
+    }
+    const id = nextId.current++;
+    const note = (state: Activity['status']) => setActivity((list) => [{ id, label, mode: txMode, status: state, hash }, ...list.filter((a) => a.id !== id)]);
+    note('pending');
+    setStatus({ tone: 'info', text: `${label} was sent before this page reloaded. Waiting for the network.`, hash });
+    waitForTx(hash).then(
+      () => {
+        note('confirmed');
+        setStatus({ tone: 'ok', text: `${label} confirmed.`, hash });
+        void latestRefresh.current(true);
+      },
+      (e: unknown) => {
+        if (!(e instanceof Reverted)) return;
+        note('failed');
+        setStatus({ tone: 'error', text: `${label} failed. ${errorText(e)}`, hash });
+      },
+    );
+  }, []);
 
   // The contracts' addresses. Nothing can show without them, so a failed read is tried again.
   const found = markets.length > 0;
@@ -302,6 +369,7 @@ export function App() {
     setMode('public');
     setShadow(null);
     setPrivateBalances(null);
+    setAdded(null);
   }, []);
 
   const clearWallet = useCallback(() => {
@@ -512,22 +580,30 @@ export function App() {
       );
     const forget = () => setActivity((list) => list.filter((a) => a.id !== id));
     const drop = () => {
+      keepUnderWay(null);
       forget();
       letGo();
     };
     note({});
-    const flow: Flow = { label, mode: txMode, stage: 'wallet', started: Date.now(), drop };
+    let flow: Flow = { label, mode: txMode, stage: 'wallet', started: Date.now(), drop };
+    setLarge(true);
     setStatus({ tone: 'info', text: `${label}: confirm in your wallet.`, flow });
 
     let hash: string;
     try {
       const tx = await build();
       if (!holds()) return false;
+      if (tx.kind === 'private') {
+        flow = { ...flow, shows: whatShows(tx.actions, user) };
+        setStatus((now) => (now?.flow ? { ...now, flow } : now));
+      }
+      keepUnderWay({ label, mode: txMode, started: flow.started });
       const sent = tx.kind === 'private' ? await account.strk20InvokeTransaction(tx.actions) : await account.execute(tx.calls);
       hash = sent.transaction_hash;
     } catch (e) {
       // Closed while the wallet was still deciding: there is nobody left to tell.
       if (!holds()) return false;
+      keepUnderWay(null);
       const text = errorText(e);
       if (text === CANCELLED || e instanceof Stop) forget();
       else note({ status: 'failed' });
@@ -539,12 +615,14 @@ export function App() {
     }
 
     note({ status: 'pending', hash });
+    keepUnderWay({ label, mode: txMode, started: flow.started, hash });
     setStatus({ tone: 'info', text: `${label} sent. Waiting for the network.`, hash, flow: { ...flow, stage: 'network' } });
     // Sent from here on: forms clear unless it is known to have failed, so it is not sent twice.
     const landed = waitForTx(hash).then(
       async () => {
         note({ status: 'confirmed' });
-        setStatus({ tone: 'ok', text: `${label} confirmed.`, hash });
+        keepUnderWay(null);
+        setStatus({ tone: 'ok', text: `${label} confirmed.`, hash, portfolio: view !== 'portfolio' });
         // Private notes changed: hide the old figures until the wallet shares them again.
         if (txMode === 'private') setPrivateBalances(null);
         await latestRefresh.current(true);
@@ -553,6 +631,7 @@ export function App() {
         return true;
       },
       (e: unknown) => {
+        keepUnderWay(null);
         if (e instanceof Reverted) {
           note({ status: 'failed' });
           setStatus({ tone: 'error', text: `${label} failed. ${errorText(e)}`, hash, details: report(label, e) });
@@ -585,8 +664,25 @@ export function App() {
     toTop(next === view ? glide() : 'instant');
   }
 
+  /** On a wide screen the Portfolio is further down the same page. */
+  function seePortfolio() {
+    show('portfolio');
+    if (window.matchMedia('(min-width: 960px)').matches) document.querySelector('.area-portfolio')?.scrollIntoView({ behavior: glide() });
+  }
+
+  /** Fills in the Lock form of a market and shows it. */
+  function lockAmount(strk: bigint, yt: string) {
+    // At once, so nothing above the form still changes height while the page scrolls to it.
+    setTypedNow(strk);
+    pick(yt);
+    setTab('lock');
+    setSent(strk);
+    setView('lock');
+    window.setTimeout(() => document.querySelector('.area-action')?.scrollIntoView({ behavior: glide() }), 50);
+  }
+
   function openAction(next: ActionTab, side: ActionSub | null = null, yt: string | null = null) {
-    if (yt) setPicked(yt);
+    if (yt) pick(yt);
     setTab(next);
     setSub(side);
     setVisit((v) => v + 1);
@@ -617,25 +713,41 @@ export function App() {
       readingPrivate,
       offers: offers[m.yt]?.filter((o) => worthShowing(o, holder ? toAddress(holder) : null)) ?? null,
       showOffers: () => {
-        setPicked(m.yt);
+        pick(m.yt);
         setView('market');
         window.setTimeout(() => document.querySelector('.offers')?.scrollIntoView({ behavior: glide() }), 50);
       },
-      showPortfolio: () => show('portfolio'),
+      showPortfolio: seePortfolio,
       month,
       floating: lastMonth?.yearly ?? null,
       pace: lastMonth?.here ?? null,
       elsewhere: lastMonth?.elsewhere ?? null,
       explainPrivacy: () => setDialog('privacy'),
+      typed,
+      setTyped,
+      sent,
+      takeSent: () => setSent(null),
+      lockAmount,
+      added,
+      noteAdded: setAdded,
+      hidden,
+      setHidden: (next) => {
+        keepHidden(next);
+        setHidden(next);
+      },
     };
   }
   const every = markets.flatMap((m) => propsFor(m) ?? []);
   const shared = every.find((p) => p.market === market) ?? null;
   const pool = shared?.pool ?? null;
   const atHome = every.find((p) => p.market === home);
+  const unopened = MARKETS.filter(isPlanned).filter((c) => !markets.some((m) => m.yt === c.yt));
+  const bigFlow = status?.flow?.mode === 'private' && large ? status.flow : null;
+  // A phone that goes to sleep halfway takes the wallet's proof with it.
+  const awake = useAwake(status?.flow?.mode === 'private');
 
   return (
-    <div className="app" data-mode={mode}>
+    <div className="app" data-mode={mode} data-hidden={hidden || undefined}>
       <header className="top">
         <div className="brand">
           <Logo />
@@ -693,7 +805,7 @@ export function App() {
         </div>
       )}
 
-      {atHome && onChain && <MoveNotice key={user ?? ''} {...atHome} retired={retired} />}
+      {atHome && onChain && <MoveNotice key={user ?? ''} {...atHome} every={every} unopened={unopened} retired={retired} />}
 
       {!shared ? (
         <div className="setup" role="status">
@@ -715,17 +827,19 @@ export function App() {
         <main className="grid" data-view={view}>
           {markets.length > 1 && (
             <div className="area in-lock in-market area-picker">
-              <MarketPicker markets={markets} figures={figures} current={shared.market} choose={setPicked} />
+              <MarketPicker markets={markets} figures={figures} current={shared.market} choose={pick} amount={typed} />
             </div>
           )}
           <div className="area in-lock area-identity">
             <Identity
               mode={mode}
               market={shared.market}
+              state={shared.state}
               pool={pool}
               holder={holder}
               held={shared.held}
               connected={!!user}
+              typed={typed}
               about={() => setDialog('about')}
               privacy={() => setDialog('privacy')}
             />
@@ -734,17 +848,13 @@ export function App() {
             <ActionPanel {...shared} tab={tab} setTab={setTab} sub={sub} visit={visit} />
           </div>
           <div className="area in-lock area-calc">
-            <Calculator {...shared} />
+            <Calculator {...shared} every={every} choose={pick} />
           </div>
           <div className="area in-portfolio area-portfolio">
-            <Portfolio {...shared} every={every} retired={retired.worth} open={openAction} activity={activity} />
+            <Portfolio key={`${mode}:${holder ?? ''}`} {...shared} every={every} retired={retired.worth} open={openAction} activity={activity} />
           </div>
           <div className="area in-market area-market">
-            <Market
-              {...shared}
-              unopened={MARKETS.filter(isPlanned).filter((c) => !markets.some((m) => m.yt === c.yt))}
-              opened={setPicked}
-            />
+            <Market {...shared} every={every} unopened={unopened} opened={setPicked} />
           </div>
           {loadError && (
             <p className="problem area-note">
@@ -772,10 +882,16 @@ export function App() {
         ))}
       </nav>
 
-      {status?.flow && (
+      {bigFlow && (
+        <Sheet title={bigFlow.label} onClose={() => setLarge(false)}>
+          <PrivateProgress flow={bigFlow} hash={status?.hash} awake={awake} />
+        </Sheet>
+      )}
+      {status?.flow && !bigFlow && (
         <Progress
           flow={status.flow}
           hash={status.hash}
+          onEnlarge={status.flow.mode === 'private' ? () => setLarge(true) : undefined}
           onDismiss={() => {
             if (status.flow?.stage === 'wallet') status.flow.drop();
             setStatus(null);
@@ -787,6 +903,18 @@ export function App() {
           <span>
             {status.text}
             {status.details && <CopyButton plain text={status.details} label="Copy details" done="Copied" />}
+            {status.portfolio && view !== 'portfolio' && (
+              <button
+                type="button"
+                className="text-button in-toast"
+                onClick={() => {
+                  setStatus(null);
+                  seePortfolio();
+                }}
+              >
+                See it in your Portfolio
+              </button>
+            )}
           </span>
           {status.hash && (
             <a className="icon-link" href={`${EXPLORER_URL}/tx/${status.hash}`} target="_blank" rel="noreferrer">
@@ -833,7 +961,7 @@ export function App() {
 
       {dialog === 'about' && (
         <Sheet title="How Veil works" onClose={() => setDialog(null)}>
-          <About expiry={market?.expiry ?? null} live={pool !== null} />
+          <About expiry={market?.expiry ?? null} live={pool !== null} many={markets.length > 1} />
         </Sheet>
       )}
 
@@ -851,11 +979,18 @@ export function App() {
             ))}
             <Fact term="Needed">{PRIVATE_WALLET_API} or later</Fact>
           </dl>
-          <CopyButton
-            text={[`Veil on ${NETWORK_NAME}, private mode`, ...walletFacts().map(([name, value]) => `${name}: ${value}`)].join('\n')}
-            label="Copy these details"
-            done="Copied"
-          />
+          <div className="sheet-actions">
+            {onPhone() && (
+              <a className="pill accent" href={xverseBrowserLink()}>
+                Open this page in Xverse
+              </a>
+            )}
+            <CopyButton
+              text={[`Veil on ${NETWORK_NAME}, private mode`, ...walletFacts().map(([name, value]) => `${name}: ${value}`)].join('\n')}
+              label="Copy these details"
+              done="Copied"
+            />
+          </div>
           <Privacy />
         </Sheet>
       )}
@@ -872,14 +1007,21 @@ export function App() {
 function Identity(props: {
   mode: Mode;
   market: MarketInfo;
+  state: MarketState;
   pool: PoolState | null;
   holder: string | null;
   held: Balances | null;
   connected: boolean;
+  /** STRK in the Lock form. The rate shown is what that amount locks. */
+  typed: bigint;
   about: () => void;
   privacy: () => void;
 }) {
-  const { mode, market, holder, held } = props;
+  const { mode, market, state, pool, holder, held, typed } = props;
+  const quote = useMemo(
+    () => (pool && typed > 0n ? quoteLock(pool, state.index, state.rate, Math.floor(Date.now() / 1000), (typed * ONE) / state.rate) : null),
+    [pool, typed, state.index, state.rate],
+  );
   const pt = held?.pt ?? 0n;
   const yt = held?.yt ?? 0n;
   const lp = held?.lp ?? 0n;
@@ -900,10 +1042,10 @@ function Identity(props: {
       {pt > 0n ? (
         <>
           <div className="identity-label">Due on {formatDate(market.expiry)}</div>
-          <div className="identity-figure">
+          <div className="identity-figure own">
             {formatUnits(pt, 2)} <span className="unit">STRK</span>
           </div>
-          <div className="identity-meta">
+          <div className="identity-meta own">
             <span>
               {formatUnits(pt, 2)} PT, {formatUnits(yt, 2)} YT
             </span>
@@ -913,19 +1055,21 @@ function Identity(props: {
         </>
       ) : (
         <>
-          <div className="identity-label">Fixed until {formatDate(market.expiry)}</div>
+          <div className="identity-label">
+            {quote ? `${formatPlain(typed)} STRK locks, until ${formatDate(market.expiry)}` : `Fixed until ${formatDate(market.expiry)}`}
+          </div>
           <div className="identity-figure">
-            {formatRate(props.pool ? impliedApy(props.pool) : SIMULATED_APY)} <span className="unit">a year</span>
+            {formatRate(quote?.apy ?? (pool ? impliedApy(pool) : SIMULATED_APY))} <span className="unit">a year</span>
           </div>
           <div className="identity-meta">
             {!props.pool && <span className="tag">Simulated</span>}
             {props.pool?.paused && <span className="tag">Pool paused</span>}
             {yt > 0n || lp > 0n ? (
               <>
-                <span>
+                <span className="own">
                   You hold {[yt > 0n && `${formatUnits(yt, 2)} YT`, lp > 0n && `${formatUnits(lp, 2)} LP`].filter(Boolean).join(' and ')}
                 </span>
-                {claimable > 0n && <span>Yield {formatUnits(claimable, 4)} xSTRK</span>}
+                {claimable > 0n && <span className="own">Yield {formatUnits(claimable, 4)} xSTRK</span>}
               </>
             ) : (
               <span>
@@ -936,6 +1080,7 @@ function Identity(props: {
                     : 'Reading your balance…'}
               </span>
             )}
+            {pool && <span className="identity-rate">{quote ? `The pool’s own rate is ${formatRate(impliedApy(pool))}.` : 'Pool rate, before fees and size.'}</span>}
           </div>
         </>
       )}
@@ -993,24 +1138,119 @@ function Privacy() {
   );
 }
 
-/** Steps of a transaction in flight, with the time spent on it. A private proof takes about 30 seconds. */
-function Progress({ flow, hash, onDismiss }: { flow: Flow; hash?: string; onDismiss: () => void }) {
+/** What anyone can see of a private transaction, from what it asks the wallet to do. */
+function whatShows(actions: STRK20_ACTION[], user: string | null): string {
+  if (actions.every((a) => a.type === 'deposit')) return 'Anyone can see your wallet add this amount to the privacy pool.';
+  const toWallet = user !== null && actions.some((a) => a.type === 'withdraw' && toAddress(a.recipient) === toAddress(user));
+  if (toWallet) return 'Anyone can see this amount arrive in your wallet from the privacy pool.';
+  return 'Anyone can see your shadow account do this. Nothing on-chain says the account is yours.';
+}
+
+/** Keeps the screen on while something runs. True once the browser has agreed to it. */
+function useAwake(on: boolean): boolean {
+  const [awake, setAwake] = useState(false);
+  useEffect(() => {
+    if (!on || !('wakeLock' in navigator)) return;
+    let live = true;
+    let lock: WakeLockSentinel | null = null;
+    // The browser lets go of it whenever the page is out of sight, so it is asked for again on the way back.
+    const ask = () => {
+      if (document.visibilityState !== 'visible') return;
+      navigator.wakeLock.request('screen').then(
+        (got) => {
+          if (!live) return void got.release();
+          lock = got;
+          setAwake(true);
+        },
+        () => undefined,
+      );
+    };
+    ask();
+    document.addEventListener('visibilitychange', ask);
+    return () => {
+      live = false;
+      document.removeEventListener('visibilitychange', ask);
+      void lock?.release();
+      setAwake(false);
+    };
+  }, [on]);
+  return awake;
+}
+
+/** Seconds since `started`, as they pass. */
+function useSeconds(started: number): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const id = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, []);
-  const seconds = Math.max(0, Math.floor((now - flow.started) / 1000));
-  const clock = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+  return Math.max(0, Math.floor((now - started) / 1000));
+}
+
+const clockOf = (seconds: number) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+
+const PRIVATE_STEPS = ['Confirm in your wallet', 'Your wallet builds the proof, about 30 seconds', 'The network confirms it'];
+
+/** Most proofs are done by now. The bar never says finished before the wallet does. */
+const PROOF_SECONDS = 40;
+const RING = 2 * Math.PI * 54;
+
+/** A private transaction in flight, in full: the proof takes a while, and on a phone it is easy to wander off. */
+function PrivateProgress({ flow, hash, awake }: { flow: Flow; hash?: string; awake: boolean }) {
+  const seconds = useSeconds(flow.started);
+  const sent = flow.stage === 'network';
+  const share = sent ? 1 : Math.min(0.94, seconds / PROOF_SECONDS);
+  return (
+    <div className="proof" role="status">
+      <div className={sent ? 'proof-ring sent' : 'proof-ring'} aria-hidden="true">
+        <svg viewBox="0 0 120 120">
+          <circle className="ring-track" cx="60" cy="60" r="54" />
+          <circle className="ring-fill" cx="60" cy="60" r="54" strokeDasharray={RING} strokeDashoffset={RING * (1 - share)} />
+        </svg>
+        <span className="proof-clock num">{clockOf(seconds)}</span>
+      </div>
+      <ol className="progress-steps">
+        {PRIVATE_STEPS.map((step, i) => {
+          // While the wallet works, both of its steps are current: the page cannot tell them apart.
+          const at = i === PRIVATE_STEPS.length - 1 ? (sent ? 'now' : '') : sent ? 'done' : 'now';
+          return (
+            <li key={step} className={at}>
+              {at === 'done' && <IconCheck size={14} />}
+              {step}
+            </li>
+          );
+        })}
+      </ol>
+      <p className="proof-note">
+        {sent
+          ? 'It is on its way. You can close this; it carries on without the page.'
+          : seconds > 60
+            ? 'Still working. Proofs can take longer on a phone. Keep this page open.'
+            : `Keep this page open${awake ? '. Your screen stays on until it is done.' : ', and your phone unlocked.'}`}
+      </p>
+      {flow.shows && <p className="fine proof-shows">{flow.shows}</p>}
+      {hash && (
+        <a className="icon-link" href={`${EXPLORER_URL}/tx/${hash}`} target="_blank" rel="noreferrer">
+          Voyager <IconOut size={16} />
+        </a>
+      )}
+    </div>
+  );
+}
+
+/** Steps of a transaction in flight, with the time spent on it. A private proof takes about 30 seconds. */
+function Progress({ flow, hash, onEnlarge, onDismiss }: { flow: Flow; hash?: string; onEnlarge?: () => void; onDismiss: () => void }) {
+  const seconds = useSeconds(flow.started);
+  const clock = clockOf(seconds);
   const proving = flow.mode === 'private' && flow.stage === 'wallet';
   const steps =
     flow.mode === 'private'
-      ? ['Confirm in your wallet', 'Your wallet builds a private proof, about 30 seconds', 'The network confirms it']
+      ? PRIVATE_STEPS
       : ['Confirm in your wallet', 'The network confirms it'];
   const current = flow.stage === 'wallet' ? 0 : steps.length - 1;
   // While the wallet works, both of its steps are current: the page cannot tell them apart.
   const isCurrent = (i: number) => i === current || (proving && i === 1);
-  const fill = proving ? Math.min(0.92, seconds / 40) : null;
+  const fill = proving ? Math.min(0.94, seconds / PROOF_SECONDS) : null;
   return (
     <div className="toast info progress" role="status">
       <div className="progress-body">
@@ -1036,6 +1276,11 @@ function Progress({ flow, hash, onDismiss }: { flow: Flow; hash?: string; onDism
         {flow.stage === 'wallet' && !proving && seconds > 30 && (
           <p className="progress-note">Nothing in your wallet? Close this and try again.</p>
         )}
+        {onEnlarge && (
+          <button type="button" className="text-button" onClick={onEnlarge}>
+            Show it large
+          </button>
+        )}
         {hash && (
           <a className="icon-link" href={`${EXPLORER_URL}/tx/${hash}`} target="_blank" rel="noreferrer">
             Voyager <IconOut size={16} />
@@ -1050,7 +1295,7 @@ function Progress({ flow, hash, onDismiss }: { flow: Flow; hash?: string; onDism
 }
 
 /** A plain account of Veil for someone opening it for the first time. */
-function About({ expiry, live }: { expiry: number | null; live: boolean }) {
+function About({ expiry, live, many }: { expiry: number | null; live: boolean; many: boolean }) {
   return (
     <>
       <p className="sheet-text">
@@ -1058,6 +1303,12 @@ function About({ expiry, live }: { expiry: number | null; live: boolean }) {
         {expiry ? `, on ${formatDate(expiry)},` : ','} paid in xSTRK. Buying it for less than 1 STRK now gives you a
         fixed rate.{live ? '' : ' Until the pool is set up, the rate shown is simulated.'}
       </p>
+      {many && (
+        <p className="sheet-text">
+          <strong>Choose how long.</strong> Each maturity has its own PT, pool and rate. A larger lock moves its pool more,
+          so the rate you get is a little under the pool's own.
+        </p>
+      )}
       <p className="sheet-text">
         <strong>Or keep the yield.</strong> YT collects the xSTRK staking yield until maturity. You can buy and sell PT
         and YT in the pool before then.

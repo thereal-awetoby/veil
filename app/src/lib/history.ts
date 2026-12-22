@@ -19,6 +19,22 @@ export type Entry = {
   money: bigint;
   /** PT, YT or LP that came or went without a payment, so `money` does not tell the whole story. */
   outside: boolean;
+  /** What changed hands in each market, to work out what a position cost. */
+  moves: Move[];
+};
+
+/** What one transaction changed for the holder in one market. */
+export type Move = {
+  /** The market's YT address. */
+  market: string;
+  /** Tokens that came, or went when negative. PT on the offer board is still the holder's, so listing it changes nothing. */
+  pt: bigint;
+  yt: bigint;
+  lp: bigint;
+  /** STRK paid into this market, less what came back as change. */
+  paid: bigint;
+  /** Yield claimed from its YT, in STRK. */
+  claimed: bigint;
 };
 
 export type Step = { tx: string; block: number };
@@ -102,6 +118,63 @@ function transferOf(e: Event): { token: string; from: string; to: string; amount
 
 type Change = { market: Market; pt: bigint; yt: bigint; lp: bigint };
 
+/** What the events of one transaction changed for `me`, market by market. `rate` is what 1 xSTRK was worth, in STRK. */
+function movesIn(events: Event[], markets: Market[], me: string, rate: bigint): Move[] {
+  const { strk, xstrk } = markets[0];
+  const is = (address: string | null, other: string) => address !== null && toAddress(address) === other;
+  const isSy = (address: string) => markets.some((m) => is(m.sy, address));
+  const moves = markets.map((m) => ({ market: m.yt, pt: 0n, yt: 0n, lp: 0n, paid: 0n, claimed: 0n }));
+  // The market paid last. The xSTRK that comes back after that is its change.
+  let paying: Move | null = null;
+  // STRK that went straight between two people, to match with the offers it paid for.
+  const payments: { from: string; to: string; amount: bigint }[] = [];
+  for (const e of events) {
+    const at = toAddress(e.from_address);
+    const i = markets.findIndex((m) => is(m.pt, at) || is(m.yt, at) || is(m.pool, at) || is(m.board, at));
+    const move = moves[i];
+    const t = transferOf(e);
+    if (t && (t.from === me) !== (t.to === me)) {
+      const signed = t.to === me ? t.amount : -t.amount;
+      const other = t.to === me ? t.from : t.to;
+      if (move) {
+        if (t.from === me) paying = null;
+        if (is(markets[i].pt, at)) move.pt += is(markets[i].board, other) ? 0n : signed;
+        else if (is(markets[i].yt, at)) move.yt += signed;
+        else move.lp += signed;
+      } else if (is(strk, at) || is(xstrk, at)) {
+        const value = is(strk, at) ? t.amount : (t.amount * rate) / ONE;
+        const paid = markets.findIndex((m) => is(m.router, other));
+        if (paid >= 0 && t.from === me) {
+          paying = moves[paid];
+          paying.paid += value;
+        } else if (paying && t.to === me && isSy(other)) paying.paid -= value;
+        else if (is(strk, at)) payments.push(t);
+      }
+    } else if (move && same(e.keys[0], CLAIMED) && toAddress(e.keys[1]) === me) {
+      move.claimed += (wide(e.data, 0) * rate) / ONE;
+    } else if (move && same(e.keys[0], FILLED)) {
+      // The taker pays the maker, then the board hands over the PT.
+      const [taker, pt, cost] = [toAddress(e.data[0]), wide(e.data, 1), wide(e.data, 3)];
+      if (taker === me) {
+        move.pt += pt;
+        move.paid += cost;
+      } else if (payments.some((p) => p.from === taker && p.to === me && p.amount === cost)) move.pt -= pt;
+    }
+  }
+  return moves
+    .map((m) => ({ ...m, pt: orNone(m.pt), yt: orNone(m.yt), lp: orNone(m.lp) }))
+    .filter((m) => m.pt !== 0n || m.yt !== 0n || m.lp !== 0n || m.claimed !== 0n);
+}
+
+/** The maturities of several pools, soonest first: "Mar 2027, Dec 2027 and Jun 2028". */
+function poolDates(changes: Change[]): string {
+  const dates = changes
+    .map((c) => c.market.expiry)
+    .sort((a, b) => a - b)
+    .map((t) => formatDate(t).replace(/^\d+ /, ''));
+  return `${dates.slice(0, -1).join(', ')} and ${dates[dates.length - 1]}`;
+}
+
 const abs = (v: bigint) => (v < 0n ? -v : v);
 const f = (v: bigint) => formatUnits(abs(v), 2);
 
@@ -138,7 +211,8 @@ export function tell(events: Event[], markets: Market[], holder: string, time: n
     .filter((c) => c.pt !== 0n || c.yt !== 0n || c.lp !== 0n);
   const paid = money < 0n;
   const got = money > 0n;
-  const say = (mark: Entry['mark'], title: string, detail: string, outside = false) => ({ time, money, mark, title, detail, outside });
+  const moves = movesIn(events, markets, me, rate);
+  const say = (mark: Entry['mark'], title: string, detail: string, outside = false) => ({ time, money, mark, title, detail, outside, moves });
   const mine = (name: string) => events.some((e) => same(e.keys[0], name) && veil.has(toAddress(e.from_address)));
   const forStrk = `for ${formatRounded(abs(money), 2)} STRK`;
 
@@ -154,11 +228,14 @@ export function tell(events: Event[], markets: Market[], holder: string, time: n
 
   // Out of one market and into another, in one go.
   const target = changes.find((c) => c.lp > 0n || c.pt > 0n);
+  const pools = changes.filter((c) => c.lp > 0n);
   if (changes.length > 1 && target && changes.some((c) => c !== target && (c.lp < 0n || c.pt < 0n || c.yt < 0n))) {
+    if (pools.length > 1) return say('lp', `Spread liquidity over ${pools.length} pools`, poolDates(pools));
     return target.lp > 0n
       ? say('lp', 'Moved to the new pool', `${f(target.lp)} LP and ${f(target.yt)} YT`)
       : say('pt', `Locked again, ${f(target.pt)} STRK`, `Due ${formatDate(target.market.expiry)}`);
   }
+  if (pools.length > 1 && paid) return say('lp', `Added liquidity to ${pools.length} pools`, poolDates(pools));
 
   const { market, pt, yt, lp } = changes[0];
   const due = formatDate(market.expiry);

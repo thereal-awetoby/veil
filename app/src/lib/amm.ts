@@ -158,25 +158,84 @@ export function ptForSy(s: PoolState, index: bigint, now: number, sy: bigint): b
   return largest((pt) => quoteBuyPt(s, index, now, pt) <= sy, s.totalPt);
 }
 
-/** Rate a very small lock gets: the pool's rate after fees, before a trade moves it. `rate` is STRK per xSTRK. */
+/** Rate a very small lock gets: the pool's rate after fees, before size moves it. `rate` is STRK per xSTRK. */
 export function smallLockApy(s: PoolState, index: bigint, rate: bigint, now: number): number {
-  const sy = ONE / 1000n;
-  return lockedApy((sy * rate) / ONE, ptForSy(s, index, now, sy), s.expiry, now);
+  const years = Math.max(1, s.expiry - now) / Number(YEAR);
+  // PT is paid for at the index. When the xSTRK rate is under its high, the same PT costs less STRK.
+  const cheaper = Math.log(Number(index) / Number(rate)) / years;
+  return Math.exp(Number(s.lastLnImpliedRate - s.lnFeeRateRoot) / 1e18 + cheaper) - 1;
 }
 
 /** The least that is kept back from a PT quote. PT gains this much in under an hour, even near maturity. */
 const LEAST_MARGIN = 0.000005;
 
+/** The share of a PT quote that is asked for, 18 decimals. */
+function askedShare(expiry: number, now: number): bigint {
+  const years = Math.max(0, expiry - now) / Number(YEAR);
+  return ONE - BigInt(Math.round(Math.max(LEAST_MARGIN, LOCK_SLIPPAGE * years) * 1e18));
+}
+
 /** PT to ask for when the pool quotes `pt`: a little less, so the trade still fits if the price moves first. */
 export function ptToAsk(pt: bigint, expiry: number, now: number): bigint {
-  const years = Math.max(0, expiry - now) / Number(YEAR);
-  const margin = Math.max(LEAST_MARGIN, LOCK_SLIPPAGE * years);
-  return (pt * (ONE - BigInt(Math.round(margin * 1e18)))) / ONE;
+  return (pt * askedShare(expiry, now)) / ONE;
+}
+
+export type LockQuote = {
+  /** PT to ask for. Each pays 1 STRK at maturity. */
+  due: bigint;
+  /** The yearly rate that gives on all of the STRK paid. */
+  apy: number;
+  /* Yearly rates that add up: the pool's rate is what is locked plus these three. */
+  pool: number;
+  /** What the size of the lock moves the price by. */
+  size: number;
+  fee: number;
+  /** Kept back in case the price moves first. What the pool does not need comes back as xSTRK. */
+  held: number;
+};
+
+/** What `sy` SY locks. Null when the pool cannot take all of it, or gives nothing for it. */
+export function quoteLock(s: PoolState, index: bigint, rate: bigint, now: number, sy: bigint): LockQuote | null {
+  if (sy <= 0n) return null;
+  try {
+    const pt = ptForSy(s, index, now, sy);
+    // The pool stops selling PT near its limit. Past that, most of the deposit would come back.
+    if (pt === 0n || quoteBuyPt(s, index, now, pt) * 1000n < sy * 999n) return null;
+    const strk = (sy * rate) / ONE;
+    const due = ptToAsk(pt, s.expiry, now);
+    const apy = lockedApy(strk, due, s.expiry, now);
+    // Near its limit the pool sells PT for about 1 STRK, which locks nothing.
+    if (!(apy > 0)) return null;
+    const pool = impliedApy(s);
+    const small = smallLockApy(s, index, rate, now);
+    const traded = lockedApy(strk, pt, s.expiry, now);
+    return { due, apy, pool, size: small - traded, fee: pool - small, held: traded - apy };
+  } catch {
+    return null;
+  }
+}
+
+/** STRK to lock now for `due` STRK at maturity. Null when the pool does not have that much PT. */
+export function strkToLock(s: PoolState, index: bigint, rate: bigint, now: number, due: bigint): bigint | null {
+  if (due <= 0n) return null;
+  try {
+    const pt = (due * ONE) / askedShare(s.expiry, now) + 1n;
+    return (quoteBuyPt(s, index, now, pt) * rate) / ONE + 1n;
+  } catch {
+    return null;
+  }
+}
+
+/** The most STRK the pool locks at `apy` a year or better, with the margin that the forms keep back. */
+export function roomAt(s: PoolState, index: bigint, rate: bigint, now: number, apy: number): bigint {
+  const cost = (pt: bigint) => (quoteBuyPt(s, index, now, pt) * rate) / ONE;
+  const pt = largest((x) => lockedApy(cost(x), ptToAsk(x, s.expiry, now), s.expiry, now) >= apy, s.totalPt);
+  return pt > 0n ? cost(pt) : 0n;
 }
 
 /**
  * The most STRK the pool still locks at `share` of the rate of a very small lock or better, and
- * that rate, with the margin that the Lock form keeps back. Null when it cannot lock any.
+ * that rate. Null when it cannot lock any.
  */
 export function roomToLock(
   s: PoolState,
@@ -187,9 +246,19 @@ export function roomToLock(
 ): { strk: bigint; apy: number } | null {
   const apy = smallLockApy(s, index, rate, now) * share;
   if (!(apy > 0)) return null;
-  const cost = (pt: bigint) => (quoteBuyPt(s, index, now, pt) * rate) / ONE;
-  const pt = largest((x) => lockedApy(cost(x), ptToAsk(x, s.expiry, now), s.expiry, now) >= apy, s.totalPt);
-  return pt > 0n ? { strk: cost(pt), apy } : null;
+  const strk = roomAt(s, index, rate, now, apy);
+  return strk > 0n ? { strk, apy } : null;
+}
+
+/**
+ * When selling early starts to give back `paid`, if the pool's rate stays where it is: something
+ * that sells for `sells` now and pays `due` at `expiry` gains at one steady rate until then. Unix
+ * seconds, `now` when it already does, or null when only maturity pays that much.
+ */
+export function breaksEvenAt(paid: number, sells: number, due: number, expiry: number, now: number): number | null {
+  if (sells >= paid) return now;
+  if (!(sells > 0) || paid >= due) return null;
+  return now + ((expiry - now) * Math.log(paid / sells)) / Math.log(due / sells);
 }
 
 /** SY needed to buy `yt` YT through the router: mint cost minus what the PT sells for. */

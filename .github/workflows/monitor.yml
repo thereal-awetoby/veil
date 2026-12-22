@@ -1,6 +1,6 @@
-# Reads the Sepolia market on a schedule and fails when something needs the owner.
+# Reads the Sepolia markets on a schedule and fails when something needs the owner.
 # A failed run is the alert: GitHub notifies the person who last changed this schedule.
-name: Monitor the Sepolia market
+name: Monitor the Sepolia markets
 
 on:
   schedule:
@@ -18,13 +18,17 @@ jobs:
     env:
       RPC_URL: https://starknet-sepolia-rpc.publicnode.com
       SY: '0x022966c49cabe3f9789f44b72595899da2cc456b4b3e4da0b700a940dd1f6751'
-      YT: '0x0342565ab9e7368f821d1d19626914db79d7488cecc1ced40dfb858375213210'
-      MARKET: '0x07995054d72ea3c54564fc981ff2c33055781894af0ce11085b2acc8b5ac0a54'
+      # One market a line: its maturity, its YT and its pool. One that is not on chain yet is skipped.
+      MARKETS: |
+        2027-03-31 0x03b884f13eaf04411cf73e24c442f566a2583fbcb34971a61520155e48eaf448 0x03558e50bcd8944067269af17d8ec8d101cfe68ddfaf36ffbbe9eacc66b32272
+        2027-06-30 0x0342565ab9e7368f821d1d19626914db79d7488cecc1ced40dfb858375213210 0x07995054d72ea3c54564fc981ff2c33055781894af0ce11085b2acc8b5ac0a54
+        2027-12-31 0x059aac8d212b6f295002e1aeec7cc07f419c4bbcd713748b5bd452e2ad804185 0x004776f8fe9348f6625b56b4813b3bbb8b8cc071ef568967dfa09c3f6408b3cf
+        2028-06-30 0x03ac022ff5b3b07805ad3842f7a9d6b5cdef9831334251538da4ba3f270fffd3 0x03647ce75a282bf98553b2900236861d01776dde81ec009a7a5fb4dca4c2af3a
       OWNER: '0x01c24c047ab832c9ede0585a0f410d85f575bcf63ca2b1c3dd0718c285bc80fe'
       TREASURY: '0x01c24c047ab832c9ede0585a0f410d85f575bcf63ca2b1c3dd0718c285bc80fe'
-      # The guardian set on SY and the pool. Empty while there is none.
+      # The guardian set on SY and the pools. Empty while there is none.
       GUARDIAN: ''
-      # Set to 'true' while the pool is paused on purpose.
+      # Set to 'true' while the pools are paused on purpose.
       EXPECT_PAUSED: 'false'
     steps:
       - name: Read the contracts and check them
@@ -47,6 +51,8 @@ jobs:
             guardian: '0x3bcb4375b910093bcf636b6b2f26b26eda2a29ef5a8ee7de44b5743c3bf9a28',
           };
           const ONE = 10n ** 18n;
+          // What a node answers for an address with no contract.
+          const NO_CONTRACT = 20;
 
           async function call(contract, name) {
             for (let attempt = 1; ; attempt++) {
@@ -62,10 +68,10 @@ jobs:
                   }),
                 });
                 const body = await res.json();
-                if (body.error) throw new Error(`${name}: ${JSON.stringify(body.error)}`);
+                if (body.error) throw Object.assign(new Error(`${name}: ${JSON.stringify(body.error)}`), { code: body.error.code });
                 return body.result.map((v) => BigInt(v));
               } catch (e) {
-                if (attempt >= 3) throw e;
+                if (attempt >= 3 || e.code === NO_CONTRACT) throw e;
                 await new Promise((r) => setTimeout(r, 3000 * attempt));
               }
             }
@@ -82,69 +88,85 @@ jobs:
             if (!ok) problems.push(`${name}: ${why}`);
           };
 
+          const isOwner = (name, got) => check(name, got, got === padded(env.OWNER), `${got}, expected ${padded(env.OWNER)}`);
+          const isTreasury = (name, got) => check(name, got, got === padded(env.TREASURY), `${got}, expected ${padded(env.TREASURY)}`);
+          // A proposed owner takes over as soon as it accepts. Cancel it if you did not start it.
+          const noHandover = (name, got) => {
+            const none = got === padded(0);
+            check(name, none ? 'none' : `waiting for ${got}`, none, `${got} is proposed as the owner`);
+          };
+          const wantGuardian = padded(env.GUARDIAN || 0);
+          const isGuardian = (name, got) => check(name, got === padded(0) ? 'none' : got, got === wantGuardian, `${got}, expected ${wantGuardian}`);
+
+          async function checkMarket(date, yt, pool, rate) {
+            const state = await call(pool, 'read_state').catch((e) => {
+              if (e.code === NO_CONTRACT) return null;
+              throw e;
+            });
+            if (!state) {
+              rows.push(`| | ${date} | not open yet |`);
+              return null;
+            }
+            const [paused, stored, expiry] = await Promise.all([call(pool, 'is_paused'), call(yt, 'py_index_stored'), call(yt, 'expiry')]);
+            const days = Math.floor((Number(expiry[0]) - Date.now() / 1000) / 86400);
+            rows.push(`| | ${date} | ${days < 0 ? 'matured' : `${days} days left`} |`);
+
+            if (days >= 0) {
+              const isPaused = paused[0] !== 0n;
+              check(`${date} pool`, isPaused ? 'paused' : 'trading', isPaused === (env.EXPECT_PAUSED === 'true'),
+                isPaused ? 'paused, but EXPECT_PAUSED is not true' : 'trading, but EXPECT_PAUSED is true');
+              const apy = Math.exp(Number(u256(state, 6)) / 1e18) - 1;
+              check(`${date} fixed rate`, `${(apy * 100).toFixed(2)}% a year`, apy > 0.005 && apy < 0.3, 'outside 0.5% to 30% a year');
+              // The xSTRK rate never falls in normal running. Below its high means xSTRK lost value.
+              const high = u256(stored);
+              check(`${date} xSTRK rate`, `${decimal(rate, 6)} STRK, high ${decimal(high, 6)}`, rate >= high, 'below its high');
+            }
+
+            const [ytOwner, poolOwner, ytTreasury, poolTreasury, ytPending, poolPending, guardian] = (
+              await Promise.all([
+                call(yt, 'owner'),
+                call(pool, 'owner'),
+                call(yt, 'treasury'),
+                call(pool, 'treasury'),
+                call(yt, 'pending_owner'),
+                call(pool, 'pending_owner'),
+                call(pool, 'guardian'),
+              ])
+            ).map(address);
+            isOwner(`${date} YT owner`, ytOwner);
+            isOwner(`${date} pool owner`, poolOwner);
+            isTreasury(`${date} YT treasury`, ytTreasury);
+            isTreasury(`${date} pool treasury`, poolTreasury);
+            noHandover(`${date} YT handover`, ytPending);
+            noHandover(`${date} pool handover`, poolPending);
+            isGuardian(`${date} pool guardian`, guardian);
+            return days;
+          }
+
           try {
-            const [paused, state, rate, stored, cap, supply, expiry] = await Promise.all([
-              call(env.MARKET, 'is_paused'),
-              call(env.MARKET, 'read_state'),
+            const [rate, cap, supply, owner, pending, guardian] = await Promise.all([
               call(env.SY, 'exchange_rate'),
-              call(env.YT, 'py_index_stored'),
               call(env.SY, 'supply_cap'),
               call(env.SY, 'total_supply'),
-              call(env.YT, 'expiry'),
-            ]);
-            const owners = await Promise.all([
               call(env.SY, 'owner'),
-              call(env.YT, 'owner'),
-              call(env.MARKET, 'owner'),
-              call(env.YT, 'treasury'),
-              call(env.MARKET, 'treasury'),
-            ]);
-            const pending = await Promise.all([
               call(env.SY, 'pending_owner'),
-              call(env.YT, 'pending_owner'),
-              call(env.MARKET, 'pending_owner'),
+              call(env.SY, 'guardian'),
             ]);
-            const guardians = await Promise.all([call(env.SY, 'guardian'), call(env.MARKET, 'guardian')]);
-
-            const isPaused = paused[0] !== 0n;
-            const expectPaused = env.EXPECT_PAUSED === 'true';
-            check('Pool', isPaused ? 'paused' : 'trading', isPaused === expectPaused,
-              isPaused ? 'paused, but EXPECT_PAUSED is not true' : 'trading, but EXPECT_PAUSED is true');
-
-            const names = ['SY owner', 'YT owner', 'Pool owner', 'YT treasury', 'Pool treasury'];
-            owners.forEach((r, i) => {
-              const want = padded(i < 3 ? env.OWNER : env.TREASURY);
-              const got = address(r);
-              check(names[i], got, got === want, `${got}, expected ${want}`);
-            });
-
-            // A proposed owner takes over as soon as it accepts. Cancel it if you did not start it.
-            ['SY handover', 'YT handover', 'Pool handover'].forEach((name, i) => {
-              const got = address(pending[i]);
-              const none = got === padded(0);
-              check(name, none ? 'none' : `waiting for ${got}`, none, `${got} is proposed as the owner`);
-            });
-
-            const wantGuardian = padded(env.GUARDIAN || 0);
-            ['SY guardian', 'Pool guardian'].forEach((name, i) => {
-              const got = address(guardians[i]);
-              check(name, got === padded(0) ? 'none' : got, got === wantGuardian, `${got}, expected ${wantGuardian}`);
-            });
-
-            // The xSTRK rate never falls in normal running. Below its high means xSTRK lost value.
-            const now = u256(rate);
-            const high = u256(stored);
-            check('xSTRK rate', `${decimal(now, 6)} STRK, high ${decimal(high, 6)}`, now >= high, 'below its high');
-
+            isOwner('SY owner', address(owner));
+            noHandover('SY handover', address(pending));
+            isGuardian('SY guardian', address(guardian));
             const capped = u256(cap);
             const used = capped === 0n ? ONE : (u256(supply) * ONE) / capped;
             check('Deposit cap used', `${decimal(used * 100n, 2)}%`, used < (ONE * 90n) / 100n, 'over 90% of the cap is used');
 
-            const apy = Math.exp(Number(u256(state, 6)) / 1e18) - 1;
-            check('Pool fixed rate', `${(apy * 100).toFixed(2)}% a year`, apy > 0.005 && apy < 0.3, 'outside 0.5% to 30% a year');
-
-            const days = Math.floor((Number(expiry[0]) - Date.now() / 1000) / 86400);
-            check('Maturity', `${days} days left`, days > 14, 'under two weeks to maturity');
+            // One after another, so a public node does not turn the reads away.
+            let longest = -1;
+            for (const line of env.MARKETS.split('\n').filter((l) => l.trim())) {
+              const [date, yt, pool] = line.trim().split(/\s+/);
+              const days = await checkMarket(date, yt, pool, u256(rate));
+              if (days !== null) longest = Math.max(longest, days);
+            }
+            check('Longest maturity', longest < 0 ? 'none open' : `${longest} days left`, longest > 14, 'under two weeks to the last maturity, so open another market');
           } catch (e) {
             problems.push(`Could not read the contracts: ${e.message}`);
           }

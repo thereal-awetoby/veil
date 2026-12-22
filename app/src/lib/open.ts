@@ -1,7 +1,7 @@
 import { shortString, type Call } from 'starknet';
 import { OPENING, type MarketConfig } from '../config';
 import { approve, pyFromSy, u256 } from './chain';
-import { toFloat } from './units';
+import { ONE, toFloat } from './units';
 
 const YEAR = 31_536_000;
 
@@ -51,27 +51,35 @@ export function startingSplit(lnRate: number, { open }: Planned, now: number): {
   return { share, apy: Math.exp(lnRateAt(share, open.anchor, left)) - 1 };
 }
 
-/** What the first deposit turns into. `sy` is the SY it wraps into. */
-export function firstDeposit(sy: bigint, index: bigint, share: number): { split: bigint; rest: bigint; pt: bigint } {
+/** What a pool's first deposit turns into. */
+export type FirstDeposit = {
+  /** SY that becomes PT and YT. */
+  split: bigint;
+  /** SY that goes into the pool as it is. */
+  rest: bigint;
+  pt: bigint;
+};
+
+/** Splits `sy` SY so that PT makes up `share` of the pool. */
+export function firstDeposit(sy: bigint, index: bigint, share: number): FirstDeposit {
   const split = (sy * BigInt(Math.round(share * 1e6))) / 1_000_000n;
   return { split, rest: sy - split, pt: pyFromSy(split, index) };
 }
 
 /**
- * Deploys the YT (which deploys its PT), the pool, the router and the offer board, then makes the
- * first deposit: `amount` STRK or xSTRK becomes `sy` SY, `split` of it PT and YT, and the PT goes
- * into the pool with the rest of the SY. `user` keeps the YT and the LP tokens. All in one
- * transaction, so nobody can trade in between.
+ * Shares an amount between pools, given each one's scalar root, so that the same trade moves every
+ * rate alike: the flatter a pool's curve, the less it needs. The last one takes the odd wei.
  */
-export function openCalls(
-  planned: Planned,
-  user: string,
-  tokenIn: string,
-  amount: bigint,
-  sy: bigint,
-  { split, rest, pt }: { split: bigint; rest: bigint; pt: bigint },
-): Call[] {
-  const { yt, pool, open } = planned;
+export function shareOut(amount: bigint, scalarRoots: bigint[]): bigint[] {
+  const needs = scalarRoots.map((root) => (ONE * ONE) / root);
+  const all = needs.reduce((sum, v) => sum + v, 0n);
+  const parts = needs.map((v) => (amount * v) / all);
+  if (parts.length > 0) parts[parts.length - 1] += amount - parts.reduce((sum, v) => sum + v, 0n);
+  return parts;
+}
+
+/** Deploys the YT (which deploys its PT), the pool, the router and the offer board. */
+function deployCalls({ pool, open }: Planned): Call[] {
   const { owner, classes } = OPENING;
   const tag = dateTag(open.expiry);
   return [
@@ -100,12 +108,37 @@ export function openCalls(
     ]),
     deploy(classes.router, [pool]),
     deploy(classes.board, [open.pt]),
-    approve(tokenIn, OPENING.sy, amount),
-    { contractAddress: OPENING.sy, entrypoint: 'deposit', calldata: [user, tokenIn, ...u256(amount), ...u256(sy)] },
+  ];
+}
+
+/** The first deposit: `split` SY becomes PT and YT, and the PT goes into the pool with the rest of the SY. */
+function seedCalls({ yt, pool, open }: Planned, user: string, { split, rest, pt }: FirstDeposit): Call[] {
+  return [
     approve(OPENING.sy, yt, split),
     { contractAddress: yt, entrypoint: 'mint_py', calldata: [user, user, ...u256(split)] },
     approve(OPENING.sy, pool, rest),
     approve(open.pt, pool, pt),
     { contractAddress: pool, entrypoint: 'add_liquidity', calldata: [user, ...u256(rest), ...u256(pt), ...u256(0n)] },
+  ];
+}
+
+/**
+ * Opens markets and makes the first deposit in each: `amount` STRK or xSTRK becomes `sy` SY,
+ * which the `first` deposits share out. `user` keeps the YT and the LP tokens. All in one
+ * transaction, so nobody can trade in between.
+ */
+export function openCalls(
+  planned: Planned[],
+  user: string,
+  tokenIn: string,
+  amount: bigint,
+  sy: bigint,
+  first: FirstDeposit[],
+): Call[] {
+  return [
+    ...planned.flatMap(deployCalls),
+    approve(tokenIn, OPENING.sy, amount),
+    { contractAddress: OPENING.sy, entrypoint: 'deposit', calldata: [user, tokenIn, ...u256(amount), ...u256(sy)] },
+    ...planned.flatMap((m, i) => seedCalls(m, user, first[i])),
   ];
 }

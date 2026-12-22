@@ -113,6 +113,11 @@ export function shield(token: string, amount: bigint): STRK20_ACTION[] {
   return [{ type: 'deposit', token, amount: hex(amount) }];
 }
 
+/** Private balance -> wallet. This is public too: anyone can see the amount arrive. */
+export function unshield(token: string, amount: bigint, user: string): STRK20_ACTION[] {
+  return [{ type: 'withdraw', token, amount: hex(amount), recipient: user }];
+}
+
 /** Moves all of `token` in the shadow account to the private balance. */
 export function moveToPrivate(token: string, user: string, shadow: string): STRK20_ACTION[] {
   return [
