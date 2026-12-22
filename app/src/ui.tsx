@@ -54,6 +54,20 @@ export const IconChart = (p: IconProps) => (
   </Svg>
 );
 
+export const IconCheck = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="m5.5 12.5 4.3 4.3 8.7-9.3" />
+  </Svg>
+);
+
+/** The eye, closed. */
+export const IconEyeOff = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M3 9.5c1.9 3 4.9 5 9 5s7.1-2 9-5" />
+    <path d="m5.6 13-1.8 2.3M9.7 14.4 9 17.2M14.3 14.4l.7 2.8M18.4 13l1.8 2.3" />
+  </Svg>
+);
+
 export const IconEye = (p: IconProps) => (
   <Svg {...p}>
     <path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z" />

@@ -15,6 +15,8 @@ export type MarketConfig = {
    * PT exchange rate its pool is centred on, 18 decimals. The app shows it once it is on chain.
    */
   open?: { pt: string; expiry: number; anchor: bigint };
+  /** Left out of `.github/workflows/monitor.yml`, which watches the others. */
+  unwatched?: boolean;
 };
 
 /** One market for each maturity. The first that has not matured opens by default. */
@@ -26,11 +28,11 @@ export const MARKETS: MarketConfig[] = [
     board: '0x051ae29a4b24d5f6b370c2b1dc190a3ef14b3184329d3d9c984ba9b95ec8fc14',
     startBlock: 19847343,
   },
-  // 31 December 2026, centred for about 8 days at 6.3% a year.
+  // 31 December 2026, centred for about 8 days at 6.3% a year. Short, to see a market end.
   {
     yt: '0x07164aaff439c6189b6850b32fba8262192e95ff314e986804b17720bfeced6d',
-    pool: '0x013ec12dd12c9ad13ab031aa5ef9fac6a9c5f70b8c991dc367ec76dde5b67d9f',
-    router: '0x0528010f4a000df02cd767841a7554c5ae7685ff0e68c66f718b52dd58c3c722',
+    pool: '0x03eeba1d56c437002a3d64ac819de6459876fad7723b9a637d3f807398773a64',
+    router: '0x055ceec090ecc77b05fa17a56eab185f0e9b1325bd6e593a215c2a3c10cf54bd',
     board: '0x00667708035067999bb3753d7312e6fff9ee7febd7557ae955c785cccfa15cbb',
     startBlock: 20027000,
     open: {
@@ -38,25 +40,13 @@ export const MARKETS: MarketConfig[] = [
       expiry: 1798675200,
       anchor: 1001340000000000000n,
     },
-  },
-  // 15 January 2027, centred for about 16 days.
-  {
-    yt: '0x03b71808b29ae22a401bcccc2416f2e69d4df8e6d0a600aa24df682caf2f0275',
-    pool: '0x02cda6443eb7b183d7e2abbc1ed52128d127a0e548ce5f8e243d6a2ed41dc869',
-    router: '0x02e32585453277e0c19d924a8073a089401918384dd60b94ec3cbc628d11efb2',
-    board: '0x022302b496583c0a687b3cc3ae13fdccb2ae8f34a9814d0e861bd1cb8bbca460',
-    startBlock: 20027000,
-    open: {
-      pt: '0x0514960d15ff45231a5cf01a53ecd69cbf7abd33d59aecd0a06b748ce49f3aec',
-      expiry: 1799971200,
-      anchor: 1002680000000000000n,
-    },
+    unwatched: true,
   },
   // 31 March 2027, centred for about 97 days.
   {
     yt: '0x03b884f13eaf04411cf73e24c442f566a2583fbcb34971a61520155e48eaf448',
-    pool: '0x01f216b9d6c19903d73e38ace444f55a2107cfb827bda74fce0562eaa95c2709',
-    router: '0x03aed4a001957fe93edac918f68abb110f00621d00e0de186d8fcf613f80076f',
+    pool: '0x03558e50bcd8944067269af17d8ec8d101cfe68ddfaf36ffbbe9eacc66b32272',
+    router: '0x0084e769870198a6a77a695c0699c8b878f9e57950c04b8a2be526a73d6da71b',
     board: '0x00cb6fd14c90349e758164564a8386f34f6ca506cad02d7abb119a5b25460191',
     startBlock: 20027000,
     open: {
@@ -65,13 +55,39 @@ export const MARKETS: MarketConfig[] = [
       anchor: 1016370000000000000n,
     },
   },
+  // 31 December 2027, centred for about 372 days.
+  {
+    yt: '0x059aac8d212b6f295002e1aeec7cc07f419c4bbcd713748b5bd452e2ad804185',
+    pool: '0x004776f8fe9348f6625b56b4813b3bbb8b8cc071ef568967dfa09c3f6408b3cf',
+    router: '0x0775ec09ee2e0269de33de703fa3e95a650423b8f1c7ed05df3d6f38b3112470',
+    board: '0x029bd12a19bc0ca89356f31673fe6dc24e806c6448b702c6aa6eb5cfcf92e343',
+    startBlock: 20027000,
+    open: {
+      pt: '0x04206d44768b8f46ea0b6f0f6b129b949caeff1a49bbfdd98a6e33ce0398f61e',
+      expiry: 1830211200,
+      anchor: 1064246000000000000n,
+    },
+  },
+  // 30 June 2028, centred for about 554 days.
+  {
+    yt: '0x03ac022ff5b3b07805ad3842f7a9d6b5cdef9831334251538da4ba3f270fffd3',
+    pool: '0x03647ce75a282bf98553b2900236861d01776dde81ec009a7a5fb4dca4c2af3a',
+    router: '0x05388c530a632df939b9520c1cf8da74934cae8e6b4b8b8de388f6145d30ef24',
+    board: '0x07fdece2f09d3a28e900487eba7001193c3cfbcc745bab3c530fe86a8d585722',
+    startBlock: 20027000,
+    open: {
+      pt: '0x05bbd759f8b76f817f94a56f5d21b65dc23c3444a4b3945943039b54114db0e9',
+      expiry: 1845936000,
+      anchor: 1097166000000000000n,
+    },
+  },
 ];
 
 /**
  * What the owner deploys when opening a market from the app: classes already declared on this
- * network and the settings of the first market. The addresses of the markets above follow from
+ * network, and the settings of the new contracts. The addresses of the markets above follow from
  * these, from each maturity and from each anchor, whoever sends the transaction, so changing one
- * here changes them all. See "Open another market" in the README.
+ * here changes them all. See "Open more markets" in the README.
  */
 export const OPENING = {
   /** The Universal Deployer contract. */
@@ -89,7 +105,12 @@ export const OPENING = {
   },
   /** 18 decimals each, apart from the percentage. */
   yieldFee: 50000000000000000n,
-  scalarRoot: 40000000000000000000n,
+  /**
+   * How flat the pool's curve is. At 75, going from a tenth to nine tenths PT takes the rate from
+   * about 3% to 9.5% a year. The first market's pool has 40, which is steeper: the same lock moves
+   * its rate almost twice as far.
+   */
+  scalarRoot: 75000000000000000000n,
   lnFeeRateRoot: 2000000000000000n,
   reserveFeePercent: 50n,
 };

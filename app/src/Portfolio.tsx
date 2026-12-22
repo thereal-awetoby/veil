@@ -1,23 +1,13 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { Call } from 'starknet';
-import {
-  AmountBox,
-  Fact,
-  KeepChoice,
-  MaxButton,
-  Primary,
-  StaticToken,
-  earnsNothing,
-  underText,
-  type ActionProps,
-  type ActionSub,
-  type ActionTab,
-} from './Actions';
-import { FEE_RESERVE, NETWORK_NAME, SLIPPAGE_BPS } from './config';
+import { Fact, KeepChoice, Owned, Primary, earnsNothing, underText, type ActionProps, type ActionSub, type ActionTab } from './Actions';
+import { NETWORK_NAME, SLIPPAGE_BPS } from './config';
 import { EndedCard, paysOut } from './Ended';
-import { History, type Activity } from './History';
+import { History, usePast, useSeen, type Activity, type Past } from './History';
 import { AddLiquidity, RemoveLiquidity } from './Market';
+import { PrivateBalance } from './Private';
 import {
+  breaksEvenAt,
   fairSy,
   less,
   lpEarnings,
@@ -25,11 +15,12 @@ import {
   quoteRemoveLiquidity,
   quoteSellPt,
   quoteSellYt,
+  ytBreakEven,
   type PoolState,
 } from './lib/amm';
+import { basisOf, boughtIn, costOf, lockedRate, type Basis } from './lib/basis';
 import {
   claimCalls,
-  loadBalances,
   loadMarketState,
   loadOwners,
   loadPoolState,
@@ -45,7 +36,7 @@ import {
 } from './lib/chain';
 import { Stop, holdTo } from './lib/errors';
 import { exitPlan } from './lib/leave';
-import { moveToPrivate, runInShadow, shield } from './lib/private';
+import { moveToPrivate, runInShadow } from './lib/private';
 import {
   ONE,
   daysUntil,
@@ -55,11 +46,11 @@ import {
   formatRate,
   formatRounded,
   formatSmall,
+  formatSpan,
   formatUnits,
-  parseUnits,
-  toInputText,
+  toFloat,
 } from './lib/units';
-import { Sheet, TokenMark, type TokenKind } from './ui';
+import { IconEye, IconEyeOff, Sheet, TokenMark, type TokenKind } from './ui';
 
 /** Opens a tab of the action panel, on one side of it, in this market. */
 type Open = (tab: ActionTab, side?: ActionSub | null) => void;
@@ -86,6 +77,11 @@ const holdsAny = (p: ActionProps) => !!p.held && p.held.pt + p.held.yt + p.held.
 const now = () => Math.floor(Date.now() / 1000);
 
 export function Portfolio({ every, retired, open, activity, ...p }: PortfolioProps) {
+  const top = useSeen();
+  const [listed, setListed] = useState(false);
+  // What a position cost is only in the history, so that is read for anyone who holds one.
+  const invested = every.some((m) => !m.state.expired && m.held !== null && m.held.pt + m.held.yt + onOffer(m) > 0n);
+  const past = usePast(p, every, listed || (top.seen && invested));
   if (!p.user) {
     return (
       <div className="empty">
@@ -96,7 +92,8 @@ export function Portfolio({ every, retired, open, activity, ...p }: PortfolioPro
       </div>
     );
   }
-  const running = every.filter((m) => !m.state.expired);
+  // What comes due first is on top, as in the picker.
+  const running = every.filter((m) => !m.state.expired).sort((a, b) => a.market.expiry - b.market.expiry);
   const ended = every.filter((m) => m.state.expired && paysOut(m));
   const holding = running.filter(holdsAny);
   return (
@@ -106,7 +103,7 @@ export function Portfolio({ every, retired, open, activity, ...p }: PortfolioPro
           <p className="flush">Reading what {p.mode === 'private' ? 'your shadow account' : 'your wallet'} holds…</p>
         </div>
       )}
-      <Summary {...p} every={every} retired={retired} />
+      <Summary {...p} every={every} retired={retired} past={past} seen={top.ref} />
       {ended.map((m) => (
         <EndedCard key={m.market.yt} {...m} running={running} />
       ))}
@@ -126,13 +123,17 @@ export function Portfolio({ every, retired, open, activity, ...p }: PortfolioPro
       )}
       {holding.map((m) => (
         <section key={m.market.yt} aria-label={`Ends ${formatDate(m.market.expiry)}`}>
-          {every.length > 1 && <h2 className="group-title">Ends {formatDate(m.market.expiry)}</h2>}
-          <Positions {...m} open={(tab, side = null) => open(tab, side, m.market.yt)} />
+          {every.length > 1 && (
+            <h2 className="group-title">
+              {formatSpan(m.market.expiry)} left, until {formatDate(m.market.expiry)}
+            </h2>
+          )}
+          <Positions {...m} past={past} open={(tab, side = null) => open(tab, side, m.market.yt)} />
         </section>
       ))}
       <Holdings {...p} />
       {p.mode === 'private' && <PrivateBalance {...p} />}
-      <History key={`${p.mode}:${p.holder ?? ''}`} {...p} every={every} activity={activity} worth={invested(every, retired)} />
+      {p.holder && <History mode={p.mode} past={past} activity={activity} worth={stillIn(every, retired)} onSeen={() => setListed(true)} />}
     </>
   );
 }
@@ -172,7 +173,7 @@ const partsOf = (every: ActionProps[]) => {
 };
 
 /** What is still in Veil, in every market and the retired deployment. Null until it is all read and priced. */
-function invested(every: ActionProps[], retired: bigint | null): bigint | null {
+function stillIn(every: ActionProps[], retired: bigint | null): bigint | null {
   if (retired === null || every.some((m) => !m.held || (m.market.board && !m.offers))) return null;
   let total = retired;
   for (const w of partsOf(every)) {
@@ -182,7 +183,21 @@ function invested(every: ActionProps[], retired: bigint | null): bigint | null {
   return total;
 }
 
-function Summary({ every, retired, ...p }: ActionProps & { every: ActionProps[]; retired: bigint | null }) {
+/** What the PT or YT of a market cost its holder. */
+type Cost = Basis | 'reading' | 'unknown';
+
+function costIn(past: Past, market: string, token: 'pt' | 'yt', holds: bigint): Cost {
+  if (!past.whole) return past.unknown ? 'unknown' : 'reading';
+  const basis = basisOf(past.whole, market, token);
+  const found = boughtIn(basis) + basis.unpriced;
+  const gap = found > holds ? found - holds : holds - found;
+  // It must account for what is held. Right after a trade the history can be a step behind.
+  if (gap * 1000n > holds) return past.complete ? 'unknown' : 'reading';
+  return basis;
+}
+
+function Summary(props: ActionProps & { every: ActionProps[]; retired: bigint | null; past: Past; seen: (node: HTMLElement | null) => void }) {
+  const { every, retired, past, seen, ...p } = props;
   const { held, state } = p;
   if (!held) return null;
   const parts = partsOf(every);
@@ -198,18 +213,41 @@ function Summary({ every, retired, ...p }: ActionProps & { every: ActionProps[];
   // STRK, xSTRK and SY are the same tokens in every market, so they count once.
   const loose = held.strk + ((held.xstrk + held.sy) * state.rate) / ONE;
   const inShadow = p.mode === 'private';
+  // Everything locked, whatever its maturity: what it pays, the rate it was locked at, and what comes first.
+  const locked = every.flatMap((m) => {
+    const owned = m.state.expired || !m.held ? 0n : m.held.pt + onOffer(m);
+    return owned > 0n ? [{ m, owned, cost: costIn(past, m.market.yt, 'pt', owned) }] : [];
+  });
+  const due = locked.reduce((total, l) => total + l.owned, 0n);
+  const next = locked.reduce<number | null>((first, l) => (first === null || l.m.market.expiry < first ? l.m.market.expiry : first), null);
+  const rate = lockedRate(locked.flatMap(({ m, cost }) => (typeof cost === 'object' ? cost.lots.map((l) => ({ ...l, expiry: m.market.expiry })) : [])));
   return (
-    <section className="list summary" aria-label="Worth now">
-      <h2 className="list-title">{inShadow ? 'Shadow account, worth now' : 'Worth now'}</h2>
-      <div className="hero-figure">
+    <section className="list summary" aria-label="Worth now" ref={seen}>
+      <div className="list-head">
+        <h2 className="list-title">{inShadow ? 'Shadow account, worth now' : 'Worth now'}</h2>
+        <button type="button" className="icon-button" aria-pressed={p.hidden} aria-label="Hide amounts" onClick={() => p.setHidden(!p.hidden)}>
+          {p.hidden ? <IconEyeOff /> : <IconEye />}
+        </button>
+      </div>
+      <div className="hero-figure own">
         {priced && retired !== null ? formatRounded(pt + offered + yt + lp + claim + loose + retired, 2) : '–'}{' '}
         <span className="unit">STRK</span>
       </div>
       <p className="fine flush">
         {priced ? 'At the pool’s prices, before fees and price impact. Rates are in STRK, not dollars.' : 'PT and YT are priced once the pool is set up.'}
       </p>
+      {due > 0n && next !== null && (
+        <dl className="facts split lead">
+          <Fact term="Due at maturity">
+            <span className="own">{formatRounded(due, 2)}</span>
+          </Fact>
+          <Fact term="Locked at">{rate !== null ? `${formatRate(rate)} a year` : locked.some((l) => l.cost === 'reading') ? 'Reading…' : '–'}</Fact>
+          <Fact term={locked.length > 1 ? 'Next one due' : 'Due on'}>{formatDate(next)}</Fact>
+          <Fact term="Time left">{timeLeft(next)}</Fact>
+        </dl>
+      )}
       {priced && (
-        <dl className="facts split">
+        <dl className="facts split own">
           {pt > 0n && <Fact term="PT">{formatRounded(pt, 2)}</Fact>}
           {offered > 0n && <Fact term="PT on offer">{formatRounded(offered, 2)}</Fact>}
           {yt > 0n && <Fact term="YT">{formatRounded(yt, 2)}</Fact>}
@@ -223,107 +261,21 @@ function Summary({ every, retired, ...p }: ActionProps & { every: ActionProps[];
   );
 }
 
+const timeLeft = (expiry: number) => `${daysUntil(expiry)} ${daysUntil(expiry) === 1 ? 'day' : 'days'}`;
+
 /* Positions */
 
-function Positions(p: Props) {
-  const { held, state, pool, market } = p;
+function Positions(p: Props & { past: Past }) {
+  const { held, pool, market, past } = p;
   const [sheet, setSheet] = useState<'exit' | 'add' | 'withdraw' | null>(null);
   if (!held) return null;
-  const at = now();
-  const due = formatDate(market.expiry);
-  const asStrk = (sy: bigint) => formatRounded((sy * state.rate) / ONE, 2);
-  const busy = !p.canSign;
-  const quote = (f: () => bigint) => {
-    try {
-      const out = f();
-      return out >= 0n ? out : null;
-    } catch {
-      return null;
-    }
-  };
-  const tradable = !!pool && !pool.paused;
-  const ptOut = tradable && held.pt > 0n ? quote(() => quoteSellPt(pool, state.index, at, held.pt)) : null;
-  const ytOut = tradable && held.yt > 0n ? quote(() => quoteSellYt(pool, state.index, at, held.yt)) : null;
-  const noQuote = pool?.paused ? 'Pool paused' : tradable ? 'Too much for the pool at once' : '–';
-  const pairs = held.pt < held.yt ? held.pt : held.yt;
   const hasPosition = held.pt > 0n || held.yt > 0n || held.claimable > 0n;
   const offered = onOffer(p);
 
   return (
     <div className="positions">
-      {held.pt > 0n && (
-        <PositionCard kind="pt" title="PT" amount={held.pt} unit="PT" note={`Pays 1 STRK each on ${due}`}>
-          <dl className="facts">
-            <Fact term="Due at maturity">{formatRounded(held.pt, 2)} STRK</Fact>
-            <Fact term="Sells now for">{ptOut !== null ? `${formatRounded(ptOut, 2)} xSTRK, ${asStrk(ptOut)} STRK` : noQuote}</Fact>
-          </dl>
-          {state.rate < state.index && (
-            <p className="warn">
-              The xSTRK rate is below its high of {formatUnits(state.index)} STRK. At today's rate your PT redeems for{' '}
-              {formatUnits((held.pt * state.rate) / state.index, 2)} STRK, and YT earns nothing until it recovers.
-            </p>
-          )}
-          <div className="position-actions">
-            {pool && (
-              <button type="button" className="pill" disabled={busy || pool.paused} onClick={() => p.open('redeem', 'sell')}>
-                Sell PT
-              </button>
-            )}
-            {pairs > 0n && (
-              <button type="button" className="pill" disabled={busy} onClick={() => p.open('redeem', 'redeem')}>
-                Redeem
-              </button>
-            )}
-            <button type="button" className="pill" onClick={() => p.open('lock')}>
-              Lock more
-            </button>
-          </div>
-        </PositionCard>
-      )}
-
-      {offered > 0n && (
-        <PositionCard kind="pt" title="PT on offer" amount={offered} unit="PT" note={`Yours until someone buys it, due ${due}`}>
-          <div className="position-actions">
-            <button type="button" className="pill" onClick={p.showOffers}>
-              See your offers
-            </button>
-          </div>
-        </PositionCard>
-      )}
-
-      {(held.yt > 0n || held.claimable > 0n) && (
-        <PositionCard
-          kind="yt"
-          title="YT"
-          amount={held.yt}
-          unit="YT"
-          note={`Collects the xSTRK yield on ${formatRounded(held.yt, 2)} STRK until ${due}`}
-        >
-          <dl className="facts">
-            <Fact term="Yield earned, to claim">
-              {formatUnits(held.claimable, 4)} xSTRK
-            </Fact>
-            <Fact term="Sells now for">{ytOut !== null ? `${formatRounded(ytOut, 4)} xSTRK, ${asStrk(ytOut)} STRK` : noQuote}</Fact>
-          </dl>
-          {held.yt > 0n && <YieldPace {...p} yt={held.yt} />}
-          <div className="position-actions">
-            <button
-              type="button"
-              className={held.claimable > 0n ? 'pill accent' : 'pill'}
-              disabled={busy || held.claimable === 0n}
-              onClick={() => p.open('claim')}
-            >
-              Claim yield
-            </button>
-            {pool && held.yt > 0n && (
-              <button type="button" className="pill" disabled={busy || pool.paused} onClick={() => p.open('trade', 'sell')}>
-                Sell YT
-              </button>
-            )}
-          </div>
-        </PositionCard>
-      )}
-
+      {held.pt + offered > 0n && <LockedCard {...p} held={held} offered={offered} cost={costIn(past, market.yt, 'pt', held.pt + offered)} />}
+      {(held.yt > 0n || held.claimable > 0n) && <YieldCard {...p} held={held} cost={costIn(past, market.yt, 'yt', held.yt)} />}
       {held.lp > 0n && pool && (
         <LpCard {...p} pool={pool} add={() => setSheet('add')} withdraw={() => setSheet('withdraw')} />
       )}
@@ -332,7 +284,7 @@ function Positions(p: Props) {
         <section className="list exit" aria-label="Exit">
           <div className="list-head">
             <h2 className="list-title">Exit to xSTRK</h2>
-            <button type="button" className="pill" disabled={busy} onClick={() => setSheet('exit')}>
+            <button type="button" className="pill" disabled={!p.canSign} onClick={() => setSheet('exit')}>
               Exit all
             </button>
           </div>
@@ -363,7 +315,195 @@ function Positions(p: Props) {
   );
 }
 
-function PositionCard(props: { kind: TokenKind; title: string; amount: bigint; unit: string; note: string; children: ReactNode }) {
+/** What the pool pays for a sale right now, in SY. Null when it cannot take it. */
+function saleOf(pool: PoolState | null, quote: (pool: PoolState) => bigint): bigint | null {
+  if (!pool || pool.paused) return null;
+  try {
+    const out = quote(pool);
+    return out >= 0n ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+const noSale = (pool: PoolState | null) => (pool?.paused ? 'Pool paused' : pool ? 'Too much for the pool at once' : '–');
+
+/** How far one amount is from another, signed. */
+function Change({ from, to }: { from: bigint; to: bigint }) {
+  const gap = to - from;
+  return (
+    <span className={gap < 0n ? 'change loss num' : 'change num'}>
+      {gap < 0n ? '−' : '+'}
+      {formatRounded(gap < 0n ? -gap : gap, 2)}
+    </span>
+  );
+}
+
+/** What is locked until one maturity: what it pays, at which rate, what it sells for and when that breaks even. */
+function LockedCard(p: Props & { held: Balances; offered: bigint; cost: Cost }) {
+  const { held, state, pool, market, offered, cost } = p;
+  const at = now();
+  const owned = held.pt + offered;
+  const pairs = held.pt < held.yt ? held.pt : held.yt;
+  const basis = typeof cost === 'object' && cost.lots.length > 0 ? cost : null;
+  const rate = basis ? lockedRate(basis.lots.map((l) => ({ ...l, expiry: market.expiry }))) : null;
+  const paid = basis ? costOf(basis) : 0n;
+  const bought = basis ? boughtIn(basis) : 0n;
+  // Crumbs without a price, from refunds and rounding, do not count.
+  const allPriced = basis !== null && basis.unpriced * 1000n < owned;
+  const since = basis ? Math.min(...basis.lots.map((l) => l.time)) : null;
+
+  const sale = held.pt > 0n ? saleOf(pool, (from) => quoteSellPt(from, state.index, at, held.pt)) : null;
+  const sells = sale === null ? null : (sale * state.rate) / ONE;
+  // Only when everything has a price and is in hand can the two sides be compared.
+  const compare = allPriced && offered === 0n && sells !== null;
+  const back = compare ? breaksEvenAt(toFloat(paid), toFloat(sells), toFloat(owned), market.expiry, at) : null;
+  const along = (t: number) => (since === null ? 0 : Math.min(1, Math.max(0, (t - since) / Math.max(1, market.expiry - since))) * 100);
+
+  return (
+    <section className="list position-card locked" aria-label="PT">
+      <div className="locked-head">
+        <div>
+          <span className="faint">Due on {formatDate(market.expiry)}</span>
+          <div className="hero-figure own">
+            {formatRounded(owned, 2)} <span className="unit">STRK</span>
+          </div>
+        </div>
+        <div className="locked-rate">
+          <span className="faint">Locked rate</span>
+          <div className="hero-figure">
+            {rate !== null ? formatRate(rate) : cost === 'reading' ? '…' : '–'}
+          </div>
+        </div>
+      </div>
+      <div className="term">
+        <div className="term-track" role="img" aria-label={`${timeLeft(market.expiry)} left`}>
+          {since !== null && <span className="term-fill" style={{ width: `max(8px, ${along(at)}%)` }} />}
+          {back !== null && back > at && <span className="term-tick" style={{ left: `${along(back)}%` }} />}
+        </div>
+        <div className="term-ends">
+          <span>{since !== null ? `Locked ${formatDate(since)}` : 'Each PT pays 1 STRK'}</span>
+          <span>{timeLeft(market.expiry)} left</span>
+        </div>
+      </div>
+      <dl className="facts">
+        {paid > 0n && (
+          <Fact term={allPriced ? 'You put in' : `You put in, for ${formatUnits(bought, 2)} PT`}>
+            <span className="own">{formatRounded(paid, 2)} STRK</span>
+          </Fact>
+        )}
+        {held.pt > 0n && (
+          <Fact term="Sells now for">
+            {sells !== null ? (
+              <span className="own">
+                {formatRounded(sells, 2)} STRK{compare && <Change from={paid} to={sells} />}
+              </span>
+            ) : (
+              noSale(pool)
+            )}
+          </Fact>
+        )}
+        {compare && (
+          <Fact term="Break-even if you sell early">{back === null ? 'Only at maturity' : back <= at ? 'Reached' : `From ${formatDate(Math.ceil(back))}`}</Fact>
+        )}
+        {offered > 0n && (
+          <Fact term="On offer, yours until it sells">
+            <span className="own">{formatUnits(offered, 2)} PT</span>
+          </Fact>
+        )}
+      </dl>
+      {typeof cost === 'object' && !allPriced && (
+        <p className="fine">
+          <span className="own">{formatUnits(cost.unpriced, 2)} PT</span> here came from a split, withdrawn liquidity or another address, so {basis ? 'it is not in the locked rate.' : 'it has no locked rate of its own.'}
+        </p>
+      )}
+      {cost === 'unknown' && <p className="fine">What this cost could not be worked out from the history right now.</p>}
+      {state.rate < state.index && (
+        <p className="warn">
+          The xSTRK rate is below its high of {formatUnits(state.index)} STRK. At today's rate your PT redeems for{' '}
+          <span className="own">{formatUnits((owned * state.rate) / state.index, 2)} STRK</span>, and YT earns nothing until it recovers.
+        </p>
+      )}
+      <div className="position-actions">
+        {pool && held.pt > 0n && (
+          <button type="button" className="pill" disabled={!p.canSign || pool.paused} onClick={() => p.open('redeem', 'sell')}>
+            Sell PT
+          </button>
+        )}
+        {pairs > 0n && (
+          <button type="button" className="pill" disabled={!p.canSign} onClick={() => p.open('redeem', 'redeem')}>
+            Redeem
+          </button>
+        )}
+        <button type="button" className="pill" onClick={() => p.open('lock')}>
+          Lock more
+        </button>
+        {offered > 0n && (
+          <button type="button" className="pill" onClick={p.showOffers}>
+            See your offers
+          </button>
+        )}
+      </div>
+    </section>
+  );
+}
+
+/** YT until one maturity: what it cost, what it has earned, and the xSTRK yield that would pay for it. */
+function YieldCard(p: Props & { held: Balances; cost: Cost }) {
+  const { held, state, pool, market, cost } = p;
+  const at = now();
+  const due = formatDate(market.expiry);
+  const asStrk = (sy: bigint) => (sy * state.rate) / ONE;
+  const sale = held.yt > 0n ? saleOf(pool, (from) => quoteSellYt(from, state.index, at, held.yt)) : null;
+  const basis = typeof cost === 'object' && cost.lots.length > 0 && cost.unpriced * 1000n < held.yt ? cost : null;
+  const paid = basis ? costOf(basis) : null;
+  const earned = asStrk(held.claimable) + (basis?.claimed ?? 0n);
+  const short = paid === null ? null : paid - earned;
+  const needs = short !== null && short > 0n ? ytBreakEven(short, held.yt, state.feeRate, market.expiry, at) : null;
+  return (
+    <PositionCard kind="yt" title="YT" amount={held.yt} unit="YT" note={`Each collects the xSTRK yield on 1 STRK until ${due}`}>
+      <dl className="facts">
+        {paid !== null && (
+          <Fact term="You put in">
+            <span className="own">{formatRounded(paid, 2)} STRK</span>
+          </Fact>
+        )}
+        <Fact term="Yield earned, to claim">
+          <span className="own">{formatUnits(held.claimable, 4)} xSTRK</span>
+        </Fact>
+        {basis && basis.claimed > 0n && (
+          <Fact term="Claimed so far">
+            <span className="own">{formatRounded(basis.claimed, 4)} STRK</span>
+          </Fact>
+        )}
+        {held.yt > 0n && (
+          <Fact term="Sells now for">{sale !== null ? <span className="own">{formatRounded(asStrk(sale), 2)} STRK</span> : noSale(pool)}</Fact>
+        )}
+        {short !== null && (
+          <Fact term="Breaks even">{needs === null ? 'It has paid for itself' : `If xSTRK yields ${formatRate(needs)} a year from here`}</Fact>
+        )}
+      </dl>
+      {held.yt > 0n && <YieldPace {...p} yt={held.yt} />}
+      <div className="position-actions">
+        <button
+          type="button"
+          className={held.claimable > 0n ? 'pill accent' : 'pill'}
+          disabled={!p.canSign || held.claimable === 0n}
+          onClick={() => p.open('claim')}
+        >
+          Claim yield
+        </button>
+        {pool && held.yt > 0n && (
+          <button type="button" className="pill" disabled={!p.canSign || pool.paused} onClick={() => p.open('trade', 'sell')}>
+            Sell YT
+          </button>
+        )}
+      </div>
+    </PositionCard>
+  );
+}
+
+function PositionCard(props: { kind: TokenKind; title: string; amount: bigint; unit: string; note: ReactNode; children: ReactNode }) {
   return (
     <section className="list position-card" aria-label={props.title}>
       <div className="position-card-head">
@@ -372,7 +512,7 @@ function PositionCard(props: { kind: TokenKind; title: string; amount: bigint; u
           <span>{props.title}</span>
           <span className="faint">{props.note}</span>
         </div>
-        <span className="position-amount num">
+        <span className="position-amount num own">
           {formatUnits(props.amount, 2)} <span className="unit">{props.unit}</span>
         </span>
       </div>
@@ -397,8 +537,8 @@ function YieldPace(p: Props & { yt: bigint }) {
   const toMaturity = (Number(p.yt) / 1e18) * (Math.pow(1 + pace, days / 365) - 1) * kept;
   return (
     <p className="fine">
-      At last month's xSTRK pace, {formatRate(pace)} a year, it earns about {formatFloat(perMonth)} STRK a month, or{' '}
-      {formatFloat(toMaturity)} STRK by maturity, after the {formatPercent(state.feeRate)} fee.
+      At last month's xSTRK pace, {formatRate(pace)} a year, it earns about <Owned text={formatFloat(perMonth)} /> STRK a month, or{' '}
+      <Owned text={formatFloat(toMaturity)} /> STRK by maturity, after the {formatPercent(state.feeRate)} fee.
     </p>
   );
 }
@@ -407,12 +547,18 @@ function LpCard(p: Props & { pool: PoolState; add: () => void; withdraw: () => v
   const { held, pool, state, pace } = p;
   const lp = held?.lp ?? 0n;
   const out = quoteRemoveLiquidity(pool, lp);
+  const value = ((out.sy + fairSy(pool, state.index, now(), out.pt, 0n)) * state.rate) / ONE;
   const earns = lpEarnings(pool, state.rate, now(), pace ?? 0);
   return (
-    <PositionCard kind="lp" title="Pool liquidity" amount={lp} unit="LP" note={`${formatPercent((lp * ONE) / pool.totalLp)} of the pool`}>
+    <PositionCard kind="lp" title="Pool liquidity" amount={lp} unit="LP" note={<Owned text={`${formatPercent((lp * ONE) / pool.totalLp)} of the pool`} />}>
       <dl className="facts">
+        <Fact term="Worth now">
+          <span className="own">{formatRounded(value, 2)} STRK</span>
+        </Fact>
         <Fact term="Withdraws for">
-          {formatRounded(out.sy, 2)} xSTRK and {formatRounded(out.pt, 2)} PT
+          <span className="own">
+            {formatRounded(out.sy, 2)} xSTRK and {formatRounded(out.pt, 2)} PT
+          </span>
         </Fact>
         {pace !== null && <Fact term="Earns">About {formatRate(earns.total)} a year + fees</Fact>}
       </dl>
@@ -583,107 +729,10 @@ function useIsTreasury(p: ActionProps, needed: boolean): boolean {
   return needed && is;
 }
 
-function PrivateBalance(p: ActionProps) {
-  const b = p.privateBalances;
-  const [adding, setAdding] = useState(false);
-  return (
-    <section className="list" aria-label="Private balance">
-      <div className="list-head">
-        <h2 className="list-title">Private balance</h2>
-        <button type="button" className="pill" disabled={p.readingPrivate} onClick={p.showPrivate}>
-          {p.readingPrivate ? 'Asking wallet…' : b ? 'Refresh' : 'Show'}
-        </button>
-      </div>
-      <TokenRow kind="strk" name="STRK" amount={b?.strk ?? null} />
-      <TokenRow kind="xstrk" name="xSTRK" amount={b?.xstrk ?? null} />
-      <p className="fine">
-        {b && b.strk + b.xstrk === 0n
-          ? 'There is nothing here yet. Add some from your wallet to lock privately.'
-          : 'Held as private notes in the STRK20 pool. Your wallet asks before sharing them with Veil.'}
-      </p>
-      <div className="position-actions">
-        <button type="button" className="pill" onClick={() => setAdding(true)}>
-          Add from your wallet
-        </button>
-      </div>
-      {adding && (
-        <Sheet title="Add to your private balance" onClose={() => setAdding(false)}>
-          <AddPrivate {...p} done={() => setAdding(false)} />
-        </Sheet>
-      )}
-    </section>
-  );
-}
-
-/** Moves STRK or xSTRK from the connected wallet into the privacy pool, where private mode spends it. */
-function AddPrivate(p: ActionProps & { done: () => void }) {
-  const { market, user } = p;
-  const [kind, setKind] = useState<'strk' | 'xstrk'>('strk');
-  const [text, setText] = useState('');
-  const [wallet, setWallet] = useState<{ strk: bigint; xstrk: bigint } | 'failed' | null>(null);
-  const amount = parseUnits(text);
-
-  useEffect(() => {
-    if (!user) return;
-    let live = true;
-    // In private mode the app follows the shadow account, so the wallet's own balance is read here.
-    loadBalances(market, user).then(
-      ({ strk, xstrk }) => {
-        if (live) setWallet({ strk, xstrk });
-      },
-      () => {
-        if (live) setWallet('failed');
-      },
-    );
-    return () => {
-      live = false;
-    };
-  }, [market, user]);
-
-  const has = wallet && wallet !== 'failed' ? wallet[kind] : null;
-  const most = has === null ? null : kind === 'strk' ? (has > FEE_RESERVE ? has - FEE_RESERVE : 0n) : has;
-  const over = has !== null && amount !== null && amount > has;
-  const ready = p.canSign && amount !== null && amount > 0n && !over;
-
-  async function submit() {
-    if (amount === null) return;
-    const ok = await p.run('Add to private balance', async () => ({ kind: 'private', actions: shield(market[kind], amount) }));
-    if (ok) p.done();
-  }
-
-  return (
-    <>
-      <div className="segments" role="group" aria-label="Token">
-        {(['strk', 'xstrk'] as const).map((k) => (
-          <button key={k} type="button" aria-pressed={k === kind} className={k === kind ? 'segment on' : 'segment'} onClick={() => setKind(k)}>
-            {k === 'strk' ? 'STRK' : 'xSTRK'}
-          </button>
-        ))}
-      </div>
-      <AmountBox
-        label="You add"
-        text={text}
-        setText={setText}
-        side={[
-          wallet === 'failed' ? 'Wallet balance not available' : has === null ? 'Reading your wallet…' : `Wallet ${formatUnits(has, 2)}`,
-          most !== null ? <MaxButton key="max" onClick={() => setText(toInputText(most))} /> : null,
-        ]}
-        token={<StaticToken kind={kind} label={kind === 'strk' ? 'STRK' : 'xSTRK'} />}
-      />
-      {over && <p className="problem">More than your wallet holds.</p>}
-      <Primary p={p} label="Add to private balance" typed={text} disabled={!ready} onClick={() => void submit()} />
-      <p className="fine">
-        This step is public: anyone can see that your wallet put this amount into the privacy pool, and when. To keep the
-        link hidden, wait a while and lock a different amount. The wallet takes a fee for private transactions.
-      </p>
-    </>
-  );
-}
-
 function TokenRow(props: {
   kind: TokenKind;
   name: string;
-  amount: bigint | null;
+  amount: bigint;
   worth?: bigint;
   note?: string;
   children?: ReactNode;
@@ -693,13 +742,11 @@ function TokenRow(props: {
       <TokenMark kind={props.kind} />
       <div className="token-name">
         <span>{props.name}</span>
-        {props.worth !== undefined && props.amount !== null && props.amount > 0n && (
-          <span className="faint">{formatSmall(props.worth)} STRK</span>
-        )}
+        {props.worth !== undefined && props.amount > 0n && <span className="faint own">{formatSmall(props.worth)} STRK</span>}
         {props.note && <span className="faint">{props.note}</span>}
       </div>
       <div className="token-side">
-        <span className="num">{props.amount === null ? 'Hidden' : formatUnits(props.amount, 4)}</span>
+        <span className="num own">{formatUnits(props.amount, 4)}</span>
         {props.children}
       </div>
     </div>

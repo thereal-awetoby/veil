@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import type { Call } from 'starknet';
 import { Fact, Joint, Primary, QuoteBox, type ActionProps } from './Actions';
-import { NETWORK_NAME, RETIRED, SLIPPAGE_BPS } from './config';
-import { less, quoteAddLiquidity } from './lib/amm';
-import { addLiquidityCalls, loadMarketState, loadPoolState, type Market } from './lib/chain';
+import { NETWORK_NAME, OPENING, RETIRED, SIMULATED_APY, SLIPPAGE_BPS } from './config';
+import { MarketChoices, canOpen, isLong } from './Markets';
+import { impliedApy, less, quoteAddLiquidity } from './lib/amm';
+import { addLiquidityCalls, isDeployed, loadMarketState, loadPoolState, toAddress, type Market } from './lib/chain';
 import { Stop, holdTo } from './lib/errors';
 import { leaveCalls, loadLeft, planLeave, type LeavePlan, type Left } from './lib/leave';
-import { ONE, formatRounded, formatUnits } from './lib/units';
+import { firstDeposit, openCalls, shareOut, startingSplit, type Planned } from './lib/open';
+import { ONE, formatRate, formatRounded, formatUnits } from './lib/units';
 import { Sheet } from './ui';
 
 /** xSTRK below which a move is not worth its network fee. */
@@ -67,8 +70,11 @@ export function useRetired(current: Market | null, holder: string | null): Retir
   };
 }
 
+/** Where it can go: the pools that are open and, for the owner, markets to open on the way. */
+type Targets = { every: ActionProps[]; unopened: Planned[] };
+
 /** Shown to a wallet that still holds something in the retired deployment. */
-export function MoveNotice({ retired, ...p }: ActionProps & { retired: Retired }) {
+export function MoveNotice({ retired, ...p }: ActionProps & Targets & { retired: Retired }) {
   const { left, plan, again } = retired;
   const [open, setOpen] = useState(false);
   if (p.mode !== 'public' || !left || !plan || plan.total < WORTH_MOVING) return null;
@@ -76,8 +82,8 @@ export function MoveNotice({ retired, ...p }: ActionProps & { retired: Retired }
     <>
       <div className="banner note">
         <span>
-          You still have about {formatRounded((plan.total * left.state.rate) / ONE, 0)} STRK in Veil's first{' '}
-          {NETWORK_NAME} pool.
+          You still have <span className="own">about {formatRounded((plan.total * left.state.rate) / ONE, 0)} STRK</span> in Veil's
+          first {NETWORK_NAME} pool.
         </span>
         <button
           type="button"
@@ -91,7 +97,7 @@ export function MoveNotice({ retired, ...p }: ActionProps & { retired: Retired }
         </button>
       </div>
       {open && (
-        <Sheet title="Move to the new pool" onClose={() => setOpen(false)}>
+        <Sheet title="Move your liquidity" onClose={() => setOpen(false)}>
           <MoveForm
             {...p}
             left={left}
@@ -110,32 +116,77 @@ export function MoveNotice({ retired, ...p }: ActionProps & { retired: Retired }
   );
 }
 
-function MoveForm(p: ActionProps & { left: Left; plan: LeavePlan; again: () => void; done: () => void }) {
-  const { market, state, pool, user, left, plan } = p;
+function MoveForm(p: ActionProps & Targets & { left: Left; plan: LeavePlan; again: () => void; done: () => void }) {
+  const { market, state, pool, user, left, plan, every } = p;
   const { held, offers } = left;
   const { out, exit } = plan;
-  const quote = pool ? quoteAddLiquidity(pool, state.index, plan.total) : null;
+  const total = plan.total;
+
+  const pools = every.flatMap((m) => (m.pool && !m.pool.paused && !m.state.expired && total <= m.state.capLeft ? [{ ...m, pool: m.pool }] : []));
+  const owner = user !== null && toAddress(OPENING.owner) === toAddress(user) && toAddress(OPENING.sy) === market.sy;
+  const planned = owner && pools.length > 0 ? p.unopened.filter(canOpen) : [];
+  const [chosen, setChosen] = useState(() => [
+    ...pools.filter((m) => pools.length === 1 || isLong(m.market.expiry)).map((m) => m.market.yt),
+    ...planned.filter((m) => isLong(m.open.expiry)).map((m) => m.yt),
+  ]);
+  const into = pools.filter((m) => chosen.includes(m.market.yt));
+  const opening = planned.filter((m) => chosen.includes(m.yt));
+  const count = into.length + opening.length;
+  // The open pools first, then the ones to open.
+  const roots = [...into.map((m) => m.pool.scalarRoot), ...opening.map(() => OPENING.scalarRoot)];
+  const parts = shareOut(total, roots);
+  const gets = new Map([...into.map((m) => m.market.yt), ...opening.map((m) => m.yt)].map((yt, i) => [yt, (parts[i] * state.rate) / ONE]));
+
   let closed: string | null = null;
-  if (!pool || state.expired) closed = 'The new pool is not open, so this withdraws to xSTRK.';
-  else if (pool.paused) closed = 'The new pool is paused for now, so this withdraws to xSTRK.';
-  else if (plan.total > state.capLeft) closed = 'The new pool is near its deposit cap, so this withdraws to xSTRK.';
+  if (pools.length === 0) {
+    if (pool?.paused) closed = 'The new pool is paused for now, so this withdraws to xSTRK.';
+    else if (pool && !state.expired) closed = 'The new pool is near its deposit cap, so this withdraws to xSTRK.';
+    else closed = 'The new pool is not open, so this withdraws to xSTRK.';
+  }
   // Before maturity PT and YT redeem in pairs, so one of them can be left over.
   const odd = exit.sellPt > 0n && exit.ptOut === null ? exit.sellPt : exit.sellYt > 0n && exit.ytOut === null ? exit.sellYt : 0n;
   const oddName = exit.sellPt > 0n ? 'PT' : 'YT';
 
+  // New pools start where this market's own trades.
+  const lnRate = Math.log(1 + (pool && !state.expired ? impliedApy(pool) : SIMULATED_APY));
+  const seed = (m: Planned, sy: bigint, rate: bigint) => firstDeposit(sy, rate, startingSplit(lnRate, m, now()).share);
+  const added = into.map((m, i) => quoteAddLiquidity(m.pool, m.state.index, parts[i]));
+  const yt = added.reduce((sum, q) => sum + q.yt, 0n) + opening.reduce((sum, m, i) => sum + seed(m, parts[into.length + i], state.rate).pt, 0n);
+  let label = count > 1 ? `Move to ${count} pools` : 'Move to the new pool';
+  if (opening.length > 0) label = `Move and open ${opening.length} ${opening.length === 1 ? 'market' : 'markets'}`;
+  let ending = ' and adds it to the new one.';
+  if (closed) ending = '.';
+  else if (opening.length > 0) ending = ', opens the markets you choose and shares it between the pools.';
+  else if (count > 1) ending = ' and shares it between the ones you choose.';
+
   async function submit(add: boolean) {
     if (!user) return;
-    const ok = await p.run(add ? 'Move to the new pool' : 'Withdraw from the first pool', async () => {
+    const ok = await p.run(add ? label : 'Withdraw from the first pool', async () => {
       const latest = await loadRetired(market, user);
       if (!latest) throw new Stop('Nothing is left in the first pool.');
       const current = planLeave(latest, now());
-      holdTo(current.total, less(plan.total, SLIPPAGE_BPS.sell));
-      const calls = leaveCalls(latest, current, user);
-      if (add && market.pool) {
-        const [target, targetState] = await Promise.all([loadPoolState(market.pool), loadMarketState(market)]);
-        const { lp } = quoteAddLiquidity(target, targetState.index, current.total);
-        holdTo(lp, less(quote?.lp ?? 0n, SLIPPAGE_BPS.sell));
-        calls.push(...addLiquidityCalls(market, user, market.xstrk, current.total, less(lp, SLIPPAGE_BPS.sell)));
+      holdTo(current.total, less(total, SLIPPAGE_BPS.sell));
+      const calls: Call[] = leaveCalls(latest, current, user);
+      if (!add) return { kind: 'public', calls };
+      const there = await Promise.all(opening.map((m) => isDeployed(m.yt)));
+      if (there.some(Boolean)) throw new Stop('One of these markets is open already. It will show in a moment.');
+      const shares = shareOut(current.total, roots);
+      const fresh = await Promise.all(
+        into.map(async (m) => {
+          const [latestPool, latestState] = await Promise.all([loadPoolState(m.market.pool ?? ''), loadMarketState(m.market)]);
+          return { pool: latestPool, state: latestState };
+        }),
+      );
+      into.forEach((m, i) => {
+        const { lp } = quoteAddLiquidity(fresh[i].pool, fresh[i].state.index, shares[i]);
+        holdTo(lp, less(added[i].lp, SLIPPAGE_BPS.sell));
+        calls.push(...addLiquidityCalls(m.market, user, market.xstrk, shares[i], less(lp, SLIPPAGE_BPS.sell)));
+      });
+      if (opening.length > 0) {
+        const rest = shares.slice(into.length);
+        const sum = rest.reduce((all, v) => all + v, 0n);
+        const { rate } = fresh[0]?.state ?? (await loadMarketState(market));
+        calls.push(...openCalls(opening, user, market.xstrk, sum, sum, opening.map((m, i) => seed(m, rest[i], rate))));
       }
       return { kind: 'public', calls };
     });
@@ -146,8 +197,7 @@ function MoveForm(p: ActionProps & { left: Left; plan: LeavePlan; again: () => v
   return (
     <>
       <p className="sheet-text">
-        Veil moved to new contracts on 18 December. One transaction takes what you have out of the first pool
-        {closed ? '.' : ' and adds it to the new one.'}
+        Veil moved to new contracts on 18 December. One transaction takes what you have out of the first pool{ending}
       </p>
       <dl className="facts steps">
         {offers.length > 0 && (
@@ -171,19 +221,39 @@ function MoveForm(p: ActionProps & { left: Left; plan: LeavePlan; again: () => v
         {held.sy > 0n && <Fact term="Unwrap SY">{formatRounded(held.sy, 4)} xSTRK</Fact>}
       </dl>
       <QuoteBox
-        label={closed ? 'You get' : 'Goes into the new pool'}
-        amount={plan.total}
+        label={closed ? 'You get' : count > 1 ? 'Goes into the new pools' : 'Goes into the new pool'}
+        amount={total}
         digits={2}
         unit="xSTRK"
-        note={`Worth ${formatRounded((plan.total * left.state.rate) / ONE, 2)} STRK today`}
+        note={`Worth ${formatRounded((total * left.state.rate) / ONE, 2)} STRK today`}
         first
       />
-      {!closed && quote && (
+      {!closed && pools.length + planned.length > 1 && (
+        <MarketChoices
+          options={[
+            ...pools.map((m) => ({ yt: m.market.yt, expiry: m.market.expiry, note: `Open, ${formatRate(impliedApy(m.pool))}` })),
+            ...planned.map((m) => ({ yt: m.yt, expiry: m.open.expiry, note: `Opens at ${formatRate(startingSplit(lnRate, m, now()).apy)}` })),
+          ].map((o) => ({ ...o, gets: gets.get(o.yt) ?? null }))}
+          chosen={chosen}
+          setChosen={setChosen}
+        />
+      )}
+      {!closed && count > 0 && (
         <>
-          <Joint />
-          <QuoteBox label="You get" amount={quote.lp} digits={2} unit="LP" note={`and ${formatRounded(quote.yt, 2)} YT from the split`} />
+          {pools.length + planned.length > 1 ? (
+            <dl className="facts">
+              <Fact term="You keep">{formatRounded(yt, 2)} YT and the LP tokens</Fact>
+              {opening.length > 0 && <Fact term="Network fee">About {opening.length} STRK</Fact>}
+            </dl>
+          ) : (
+            <>
+              <Joint />
+              <QuoteBox label="You get" amount={added[0]?.lp ?? 0n} digits={2} unit="LP" note={`and ${formatRounded(yt, 2)} YT from the split`} />
+            </>
+          )}
         </>
       )}
+      {!closed && count === 0 && <p className="problem">Choose at least one maturity.</p>}
       {closed && <p className="hint">{closed}</p>}
       {odd > 0n && (
         <p className="hint">
@@ -192,8 +262,8 @@ function MoveForm(p: ActionProps & { left: Left; plan: LeavePlan; again: () => v
       )}
       <Primary
         p={p}
-        label={closed ? 'Withdraw to xSTRK' : 'Move to the new pool'}
-        disabled={!p.canSign}
+        label={closed ? 'Withdraw to xSTRK' : label}
+        disabled={!p.canSign || (!closed && count === 0)}
         onClick={() => void submit(!closed)}
       />
       {!closed && (
@@ -201,7 +271,9 @@ function MoveForm(p: ActionProps & { left: Left; plan: LeavePlan; again: () => v
           Withdraw to xSTRK instead
         </button>
       )}
-      <p className="fine">If any step fails, none of them happen.</p>
+      <p className="fine">
+        {count > 1 && 'It is shared so that the same lock moves every pool’s rate alike. '}If any step fails, none of them happen.
+      </p>
     </>
   );
 }

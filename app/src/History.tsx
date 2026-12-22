@@ -31,11 +31,10 @@ const COUNTED = 150;
 const RETRY_AFTER = 20_000;
 
 /** True from the first time the element is on screen. The history costs a few dozen reads, so it waits for that. */
-function useSeen() {
-  const ref = useRef<HTMLElement>(null);
+export function useSeen(): { ref: (node: HTMLElement | null) => void; seen: boolean } {
+  const [node, setNode] = useState<HTMLElement | null>(null);
   const [seen, setSeen] = useState(false);
   useEffect(() => {
-    const node = ref.current;
     if (seen || !node) return;
     if (!('IntersectionObserver' in window)) return setSeen(true);
     const watch = new IntersectionObserver((list) => {
@@ -43,16 +42,31 @@ function useSeen() {
     });
     watch.observe(node);
     return () => watch.disconnect();
-  }, [seen]);
-  return { ref, seen };
+  }, [seen, node]);
+  return { ref: setNode, seen };
 }
 
 type Told = Entry | 'other' | 'failed';
 
-/** Everything the acting address did in Veil, newest first, with what is still on its way on top. */
-export function History(p: ActionProps & { every: ActionProps[]; activity: Activity[]; worth: bigint | null }) {
-  const { holder, mode, every, activity, state } = p;
-  const { ref, seen } = useSeen();
+/** What the acting address did in Veil, as far as it has been read. */
+export type Past = {
+  /** Its transactions, newest first. Null before they are read. */
+  trail: Step[] | 'failed' | null;
+  told: Record<string, Told>;
+  /** The ones that have been told, newest first. */
+  entries: Entry[];
+  /** Every transaction has been read. */
+  complete: boolean;
+  /** All of the entries as of the last time they were complete, for working out what positions cost. */
+  whole: Entry[] | null;
+  /** It could not be read, or is too long to add up. */
+  unknown: boolean;
+  shown: number;
+  more: () => void;
+};
+
+/** Reads the history once `wanted`, and again whenever something the address holds has changed. */
+export function usePast({ holder, state }: ActionProps, every: ActionProps[], wanted: boolean): Past {
   const [trail, setTrail] = useState<Step[] | 'failed' | null>(null);
   const [told, setTold] = useState<Record<string, Told>>({});
   const [shown, setShown] = useState(PAGE);
@@ -67,10 +81,9 @@ export function History(p: ActionProps & { every: ActionProps[]; activity: Activ
   const rate = useRef(state.rate);
   rate.current = state.rate;
 
-  // Look again whenever something this address holds has changed.
   const holdings = every.map(({ held }) => held && [held.strk, held.xstrk, held.pt, held.yt, held.lp, held.sy].join(':')).join();
   useEffect(() => {
-    if (!seen || !holder || markets.length === 0) return;
+    if (!wanted || !holder || markets.length === 0) return;
     let live = true;
     let timer = 0;
     loadTrail(markets, holder).then(
@@ -88,12 +101,13 @@ export function History(p: ActionProps & { every: ActionProps[]; activity: Activ
       live = false;
       window.clearTimeout(timer);
     };
-  }, [seen, holder, markets, holdings, tries]);
+  }, [wanted, holder, markets, holdings, tries]);
 
   // Read the receipts that are missing, a few at a time, newest first.
   const steps = Array.isArray(trail) ? trail : [];
-  const wanted = steps.length <= COUNTED ? steps : steps.slice(0, shown);
-  const missing = wanted.filter((s) => told[s.tx] === undefined).slice(0, AT_ONCE);
+  const long = steps.length > COUNTED;
+  const due = long ? steps.slice(0, shown) : steps;
+  const missing = due.filter((s) => told[s.tx] === undefined).slice(0, AT_ONCE);
   const asking = missing.map((s) => s.tx).join();
   useEffect(() => {
     if (!holder || missing.length === 0) return;
@@ -109,7 +123,7 @@ export function History(p: ActionProps & { every: ActionProps[]; activity: Activ
   }, [asking, holder, markets]);
 
   // One that could not be read is asked for again later.
-  const failed = wanted.some((s) => told[s.tx] === 'failed');
+  const failed = due.some((s) => told[s.tx] === 'failed');
   useEffect(() => {
     if (!failed) return;
     const id = window.setTimeout(
@@ -119,23 +133,56 @@ export function History(p: ActionProps & { every: ActionProps[]; activity: Activ
     return () => window.clearTimeout(id);
   }, [failed]);
 
-  const entries = steps.flatMap((s) => {
-    const e = told[s.tx];
-    return e === undefined || e === 'other' || e === 'failed' ? [] : [e];
-  });
-  const complete = steps.length <= COUNTED && steps.every((s) => told[s.tx] !== undefined && told[s.tx] !== 'failed');
+  const entries = useMemo(
+    () =>
+      steps.flatMap((s) => {
+        const e = told[s.tx];
+        return e === undefined || e === 'other' || e === 'failed' ? [] : [e];
+      }),
+    [trail, told],
+  );
+  const complete = Array.isArray(trail) && !long && steps.every((s) => told[s.tx] !== undefined && told[s.tx] !== 'failed');
+  const whole = useRef<Entry[] | null>(null);
+  if (complete) whole.current = entries;
+  return {
+    trail,
+    told,
+    entries,
+    complete,
+    whole: whole.current,
+    unknown: trail === 'failed' || long,
+    shown,
+    more: () => setShown((n) => n + PAGE * 2),
+  };
+}
+
+/** Everything the acting address did in Veil, newest first, with what is still on its way on top. */
+export function History(props: {
+  mode: ActionProps['mode'];
+  past: Past;
+  activity: Activity[];
+  worth: bigint | null;
+  /** Told when the list is on screen for the first time. */
+  onSeen: () => void;
+}) {
+  const { mode, past, activity, worth, onSeen } = props;
+  const { trail, told, entries, complete, shown } = past;
+  const { ref, seen } = useSeen();
+  useEffect(() => {
+    if (seen) onSeen();
+  }, [seen]);
+  const steps = Array.isArray(trail) ? trail : [];
   const visible = steps.slice(0, shown).filter((s) => told[s.tx] !== 'other');
   // Sent from this page and not in the history yet.
   const pending = activity.filter((a) => a.mode === mode && !(a.hash && steps.some((s) => BigInt(s.tx) === BigInt(a.hash ?? '0'))));
 
-  if (!holder) return null;
   return (
     <section className="list history" aria-label="History" ref={ref}>
       <div className="list-head">
         <h2 className="list-title">History</h2>
         {complete && entries.length > 0 && <CopyButton text={asCsv(entries)} label="Copy as CSV" done="Copied" />}
       </div>
-      {complete && entries.length > 1 && <Totals entries={entries} worth={p.worth} />}
+      {complete && entries.length > 1 && <Totals entries={entries} worth={worth} />}
       {pending.map((a) => (
         <div key={a.id} className="activity-row">
           <span className={`dot ${a.status}`} aria-hidden="true" />
@@ -163,12 +210,12 @@ export function History(p: ActionProps & { every: ActionProps[]; activity: Activ
           <div key={s.tx} className="activity-row">
             <TokenMark kind={e.mark} />
             <div className="token-name">
-              <span>{e.title}</span>
-              <span className="faint">{e.detail}</span>
+              <span className="own">{e.title}</span>
+              <span className="faint own">{e.detail}</span>
             </div>
             <div className="token-side">
               {e.money !== 0n && (
-                <span className="num">
+                <span className="num own">
                   {e.money > 0n ? '+' : '−'}
                   {formatRounded(e.money > 0n ? e.money : -e.money, 2)} <span className="unit">STRK</span>
                 </span>
@@ -179,7 +226,7 @@ export function History(p: ActionProps & { every: ActionProps[]; activity: Activ
         );
       })}
       {steps.length > shown && (
-        <button type="button" className="text-button more" onClick={() => setShown((n) => n + PAGE * 2)}>
+        <button type="button" className="text-button more" onClick={past.more}>
           Show older
         </button>
       )}
@@ -209,7 +256,7 @@ function Totals({ entries, worth }: { entries: Entry[]; worth: bigint | null }) 
   const result = worth === null || entries.some((e) => e.outside) ? null : out + worth - into;
   return (
     <>
-      <dl className="facts split">
+      <dl className="facts split own">
         <Fact term="Put in">{formatRounded(into, 2)}</Fact>
         <Fact term="Taken out">{formatRounded(out, 2)}</Fact>
         {worth !== null && <Fact term="Still in Veil">{formatRounded(worth, 2)}</Fact>}

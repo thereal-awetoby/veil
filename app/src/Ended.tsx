@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { Fact, Joint, KeepChoice, Primary, QuoteBox, type ActionProps } from './Actions';
 import { SLIPPAGE_BPS } from './config';
 import { Maturities } from './Markets';
-import { impliedApy, less, lockedApy, ptForSy, ptToAsk, roomToLock } from './lib/amm';
+import { impliedApy, less, ptForSy, ptToAsk, quoteLock, roomToLock } from './lib/amm';
 import { buyPtCalls, loadMarketState, loadPoolState, toAddress } from './lib/chain';
 import { Stop, holdTo } from './lib/errors';
 import { leaveCalls, loadLeft, planLeave, type LeavePlan, type Left } from './lib/leave';
@@ -39,11 +39,11 @@ export function EndedCard(p: ActionProps & { running: ActionProps[] }) {
     <section className="list ended" aria-label={`Ended ${formatDate(market.expiry)}`}>
       <h2 className="list-title">Ended {formatDate(market.expiry)}</h2>
       <p className="fine flush">This is ready to take out, or to lock again.</p>
-      <div className="hero-figure">
+      <div className="hero-figure own">
         {formatRounded(strk(plan.total), 2)} <span className="unit">STRK</span>
       </div>
-      <dl className="facts">
-        {loose > 0n && <Fact term={`${formatUnits(loose, 2)} PT`}>{formatRounded(strk((loose * ONE) / state.index), 2)} STRK</Fact>}
+      <dl className="facts own">
+        {loose > 0n && <Fact term={<span className="own">{formatUnits(loose, 2)} PT</span>}>{formatRounded(strk((loose * ONE) / state.index), 2)} STRK</Fact>}
         {left.held.lp > 0n && (
           <Fact term="Pool liquidity">{formatRounded(strk(plan.out.sy + (plan.out.pt * ONE) / state.index), 2)} STRK</Fact>
         )}
@@ -145,17 +145,12 @@ function LockAgain(p: FormProps & { targets: ActionProps[] }) {
   const quote = useMemo(() => {
     if (!pool) return null;
     const at = now();
-    try {
-      const room = roomToLock(pool, state.index, state.rate, at);
-      const most = room ? (room.strk * ONE) / state.rate : 0n;
-      const spent = plan.total < most ? plan.total : most;
-      const pt = ptToAsk(ptForSy(pool, state.index, at, spent), expiry, at);
-      const apy = lockedApy((spent * state.rate) / ONE, pt, expiry, at);
-      return pt > 0n && apy > 0 ? { spent, pt, apy } : null;
-    } catch {
-      return null;
-    }
-  }, [pool, state, plan.total, expiry]);
+    const room = roomToLock(pool, state.index, state.rate, at);
+    const most = room ? (room.strk * ONE) / state.rate : 0n;
+    const spent = plan.total < most ? plan.total : most;
+    const locks = quoteLock(pool, state.index, state.rate, at, spent);
+    return locks && { spent, pt: locks.due, apy: locks.apy };
+  }, [pool, state, plan.total]);
   const rest = quote ? plan.total - quote.spent : 0n;
 
   async function submit() {
@@ -187,7 +182,7 @@ function LockAgain(p: FormProps & { targets: ActionProps[] }) {
           }))}
           current={target.market.yt}
           choose={setChosen}
-          inSheet
+          dated
         />
       )}
       <Steps left={left} plan={plan} />

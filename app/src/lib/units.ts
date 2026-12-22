@@ -46,6 +46,11 @@ export function formatRounded(value: bigint, digits = 2): string {
   return formatUnits(value + 10n ** BigInt(18 - digits) / 2n, digits);
 }
 
+/** An amount inside a sentence: 100 rather than 100.00, but 97.25 as it is. */
+export function formatPlain(value: bigint): string {
+  return formatRounded(value, 2).replace(/\.00$/, '');
+}
+
 /** Decimals to show an amount with beside another one: four when two would hide the difference. */
 export function digitsFor(amount: bigint, other: bigint): number {
   const gap = amount > other ? amount - other : other - amount;
@@ -64,6 +69,12 @@ export function suggest(value: bigint): { value: bigint; text: string } {
   const step = 10n ** BigInt(18 - digits);
   const rounded = (value / step) * step;
   return { value: rounded, text: formatUnits(rounded, digits) };
+}
+
+/** An amount to pay for a set result: rounded up, so rounding never leaves the result short. */
+export function atLeast(value: bigint): bigint {
+  const step = 10n ** (value >= 10n * ONE ? 16n : 14n);
+  return ((value + step - 1n) / step) * step;
 }
 
 /** Plain text for an input field: no separators, no trailing zeros. */
@@ -107,6 +118,19 @@ export function formatAgo(unixSeconds: number): string {
 export function daysUntil(unixSeconds: number): number {
   return Math.max(0, Math.ceil((unixSeconds - Date.now() / 1000) / 86400));
 }
+
+/** Days in an average month. */
+const MONTH = 365.25 / 12;
+
+/** How long until a date, as people say it: "9 days", "3 months", "18 months". */
+export function formatSpan(unixSeconds: number): string {
+  const days = daysUntil(unixSeconds);
+  if (days < 50) return `${days} ${days === 1 ? 'day' : 'days'}`;
+  return `${Math.round(days / MONTH)} months`;
+}
+
+/** The same as a name for a market: "9-day", "3-month". */
+export const termName = (unixSeconds: number) => formatSpan(unixSeconds).replace(' ', '-').replace(/s$/, '');
 
 export function shortAddress(address: string): string {
   return `${address.slice(0, 6)}…${address.slice(-4)}`;

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent, type PointerEvent } from 'react';
+import { useEffect, useMemo, useState, type ChangeEvent } from 'react';
 import {
   AmountBox,
   Fact,
@@ -13,8 +13,9 @@ import {
   useSpend,
   type ActionProps,
 } from './Actions';
+import { Chart } from './Chart';
 import { EXPLORER_URL, FAUCET_URL, MARKETS, NETWORK_NAME, OPENING, RATE_SOURCE, SIMULATED_APY, SLIPPAGE_BPS } from './config';
-import { OpenMarket, canOpen } from './Markets';
+import { OpenMarkets, canOpen } from './Markets';
 import {
   fairSy,
   impliedApy,
@@ -65,9 +66,11 @@ import {
   formatRate,
   formatRounded,
   formatSmall,
+  formatSpan,
   formatUnits,
   parseUnits,
   shortAddress,
+  termName,
   toFloat,
 } from './lib/units';
 import { IconOut, Sheet, TokenMark } from './ui';
@@ -100,13 +103,15 @@ function supplyOf({ pool, state, pace }: ActionProps): Supply | null {
 }
 
 type MarketProps = ActionProps & {
+  /** One for each market whose figures are in. */
+  every: ActionProps[];
   /** Markets in the settings that are not on chain yet. */
   unopened: Planned[];
   /** Puts a market on screen by its YT address, once it is found. */
   opened: (yt: string) => void;
 };
 
-export function Market({ unopened, opened, ...p }: MarketProps) {
+export function Market({ unopened, opened, every, ...p }: MarketProps) {
   const { market, state, pool } = p;
   const [days, setDays] = useState<number>(30);
   const [sheet, setSheet] = useState<'add' | 'remove' | null>(null);
@@ -182,7 +187,7 @@ export function Market({ unopened, opened, ...p }: MarketProps) {
 
   return (
     <>
-      {pool && !state.expired && <RateCompare {...p} pool={pool} />}
+      {pool && !state.expired && <RateCompare {...p} pool={pool} every={every} />}
       <section className="market" aria-label="Market">
         <div className="market-head">
           <h2 className="list-title">xSTRK rate{elsewhere && ` on ${elsewhere}`}</h2>
@@ -246,7 +251,7 @@ export function Market({ unopened, opened, ...p }: MarketProps) {
               <Fact term={`Swap fees, ${FEE_DAYS} days`}>{feeText(activity, state.rate)}</Fact>
               {p.user && (
                 <Fact term="Your liquidity">
-                  {p.held ? `${formatPercent((p.held.lp * ONE) / pool.totalLp)} of the pool` : 'Reading…'}
+                  {p.held ? <span className="own">{formatPercent((p.held.lp * ONE) / pool.totalLp)} of the pool</span> : 'Reading…'}
                 </Fact>
               )}
             </>
@@ -296,7 +301,7 @@ export function Market({ unopened, opened, ...p }: MarketProps) {
       </section>
       {pool && <RecentTrades activity={activity} rate={state.rate} />}
       {market.board && <Offers key={market.board} {...p} defaultApy={pool ? impliedApy(pool) : SIMULATED_APY} />}
-      {p.mode === 'public' && p.user && <OwnerControls key={market.yt} {...p} unopened={unopened} opened={opened} />}
+      {p.mode === 'public' && p.user && <OwnerControls key={market.yt} {...p} every={every} unopened={unopened} opened={opened} />}
     </>
   );
 }
@@ -305,14 +310,17 @@ export function Market({ unopened, opened, ...p }: MarketProps) {
 const poolAmount = (value: bigint) => (value >= 1000n * ONE ? formatUnits(value + ONE / 2n, 0) : formatRounded(value, 2));
 
 /**
- * The pool's fixed rate beside what xSTRK earned over the last month: two bars on one scale that
- * starts at zero, each labelled with its value.
+ * The fixed rate of each maturity beside what xSTRK earned over the last month: bars on one scale
+ * that starts at zero, each labelled with its value.
  */
-function RateCompare(p: ActionProps & { pool: PoolState }) {
-  const { pool, floating: pace, market, month, elsewhere } = p;
+function RateCompare(p: ActionProps & { pool: PoolState; every: ActionProps[] }) {
+  const { pool, floating: pace, market, month, elsewhere, every } = p;
   const on = elsewhere ? ` on ${elsewhere}` : '';
   const fixed = impliedApy(pool);
-  const scale = Math.max(fixed, pace ?? 0, 0.01);
+  const terms = every
+    .flatMap((m) => (m.pool && !m.state.expired ? [{ yt: m.market.yt, expiry: m.market.expiry, apy: impliedApy(m.pool) }] : []))
+    .sort((a, b) => a.expiry - b.expiry);
+  const scale = Math.max(...terms.map((t) => t.apy), pace ?? 0, 0.01);
   const width = (v: number) => `${(Math.max(0, v) / scale) * 100}%`;
   const due = formatDate(market.expiry);
   let read: string;
@@ -322,22 +330,27 @@ function RateCompare(p: ActionProps & { pool: PoolState }) {
     // From the rounded figures above it, so the three agree.
     const gap = (Math.round(fixed * 10000) - Math.round(pace * 10000)) / 10000;
     const against = `what xSTRK earned${on} over the last month.`;
-    read = gap === 0 ? `The fixed rate matches ${against}` : `The fixed rate is ${formatRate(Math.abs(gap))} a year ${gap > 0 ? 'above' : 'below'} ${against}`;
+    const rate = terms.length > 1 ? `The ${termName(market.expiry)} rate` : 'The fixed rate';
+    read = gap === 0 ? `${rate} matches ${against}` : `${rate} is ${formatRate(Math.abs(gap))} a year ${gap > 0 ? 'above' : 'below'} ${against}`;
     if (earnsNothing(p)) read += ` On ${NETWORK_NAME} it earns nothing.`;
   }
   return (
     <section className="list compare" aria-label="Fixed or floating">
       <h2 className="list-title">Fixed or floating</h2>
       <div className="bars">
-        <div className="bar-row" title={`Fixed rate until ${due}: ${formatRate(fixed)} a year`}>
-          <div className="bar-label">
-            <span>Fixed rate, until {due}</span>
-            <span className="num">{formatRate(fixed)}</span>
+        {terms.map(({ yt, expiry, apy }) => (
+          <div key={yt} className="bar-row" title={`Fixed rate until ${formatDate(expiry)}: ${formatRate(apy)} a year`}>
+            <div className="bar-label">
+              <span>
+                {terms.length > 1 ? `Fixed for ${formatSpan(expiry)}` : 'Fixed rate'}, until {formatDate(expiry)}
+              </span>
+              <span className="num">{formatRate(apy)}</span>
+            </div>
+            <div className="bar-track">
+              <div className={yt === market.yt ? 'bar-fill fixed' : 'bar-fill fixed other'} style={{ width: width(apy) }} />
+            </div>
           </div>
-          <div className="bar-track">
-            <div className="bar-fill fixed" style={{ width: width(fixed) }} />
-          </div>
-        </div>
+        ))}
         <div className="bar-row" title={pace === null ? 'xSTRK yield over the last month: not loaded' : `xSTRK yield${on} over the last month: ${formatRate(pace)} a year`}>
           <div className="bar-label">
             <span>xSTRK yield{on}, last month</span>
@@ -366,7 +379,7 @@ type Role = { name: string; address: string };
  * Pausing, the deposit cap, the fee on yield, the guardian and handing over ownership. Only the
  * owner wallet, a wallet proposed as the next owner and the guardian see this.
  */
-function OwnerControls({ unopened, opened, ...p }: MarketProps) {
+function OwnerControls({ unopened, opened, every, ...p }: MarketProps) {
   const { market, state, pool, user } = p;
   const [owners, setOwners] = useState<Owners | null>(null);
   const [treasuryInterest, setTreasuryInterest] = useState<bigint | null>(null);
@@ -416,7 +429,7 @@ function OwnerControls({ unopened, opened, ...p }: MarketProps) {
     ...(ownsPool && market.pool && owners.guardian.pool !== null ? [{ name: 'the pool', address: market.pool }] : []),
   ];
   const guardians = [owners.guardian.sy, owners.guardian.pool].filter((g): g is string => g !== null);
-  const checks = healthChecks(p, owners, me);
+  const checks = healthChecks(p, every, owners, me);
   const openable = toAddress(OPENING.owner) === me && toAddress(OPENING.sy) === market.sy ? unopened.filter(canOpen) : [];
   const changed = () => setReload((n) => n + 1);
 
@@ -563,9 +576,13 @@ function OwnerControls({ unopened, opened, ...p }: MarketProps) {
       )}
       {openable.length > 0 && (
         <div className="offer-tip">
-          <span>You can open another market, with its own maturity and pool.</span>
+          <span>
+            {openable.length === 1
+              ? 'You can open another market, with its own maturity and pool.'
+              : `${openable.length} more maturities can open, each with its own pool. One transaction can open several.`}
+          </span>
           <button type="button" className="pill" onClick={() => setSheet('open')}>
-            Open a market
+            {openable.length === 1 ? 'Open a market' : 'Open markets'}
           </button>
         </div>
       )}
@@ -603,8 +620,8 @@ function OwnerControls({ unopened, opened, ...p }: MarketProps) {
         </div>
       )}
       {sheet === 'open' && (
-        <Sheet title="Open a market" onClose={() => setSheet(null)}>
-          <OpenMarket
+        <Sheet title={openable.length === 1 ? 'Open a market' : 'Open markets'} onClose={() => setSheet(null)}>
+          <OpenMarkets
             {...p}
             options={openable}
             done={(yt) => {
@@ -663,11 +680,10 @@ function guardianText(guardians: string[], me: string): string {
 
 type Health = { name: string; value: string; ok: boolean };
 
-/** The monitor watches the market it was set up for, not the ones opened from the app. */
-const isMonitored = (market: ActionProps['market']) => !MARKETS.some((c) => c.yt === market.yt && c.open);
+const isMonitored = (market: ActionProps['market']) => !MARKETS.some((c) => c.yt === market.yt && c.unwatched);
 
 /** What the monitor checks, read here from the state the app already has. */
-function healthChecks(p: ActionProps, owners: Owners, me: string): Health[] {
+function healthChecks(p: ActionProps, every: ActionProps[], owners: Owners, me: string): Health[] {
   const { state, pool, market } = p;
   const list: Health[] = [];
   if (pool) list.push({ name: 'Pool', value: pool.paused ? 'Paused' : 'Trading', ok: !pool.paused });
@@ -683,7 +699,9 @@ function healthChecks(p: ActionProps, owners: Owners, me: string): Health[] {
     list.push({ name: 'Pool fixed rate', value: `${formatRate(apy)} a year`, ok: apy > 0.005 && apy < 0.3 });
   }
   const days = daysUntil(market.expiry);
-  list.push({ name: 'Maturity', value: state.expired ? 'Matured' : `${days} days left`, ok: state.expired || days > 14 || !isMonitored(market) });
+  // A market running out is fine for as long as there is a longer one to lock in.
+  const longest = Math.max(...every.map((m) => daysUntil(m.market.expiry)));
+  list.push({ name: 'Maturity', value: state.expired ? 'Matured' : `${days} days left`, ok: state.expired || longest > 14 });
   const all = [owners.sy, owners.yt, ...(owners.pool ? [owners.pool] : [])];
   list.push({
     name: 'Owner',
@@ -1036,130 +1054,27 @@ function breakdown({ earnings, xstrkApy, assumed }: Supply, activity: Activity, 
 const shortDate = (t: number) =>
   new Date(t * 1000).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' });
 
-/** Round tick step: 1, 2 or 5 times a power of ten. */
-function niceStep(span: number, count: number): number {
-  const raw = span / count;
-  const power = Math.pow(10, Math.floor(Math.log10(raw)));
-  const unit = raw / power;
-  return (unit <= 1 ? 1 : unit <= 2 ? 2 : unit <= 5 ? 5 : 10) * power;
-}
-
-// The plot is drawn in a 1000 x 1000 box stretched to the frame; lines keep their width.
-const W = 1000;
-const H = 1000;
-
 function RateChart({ points, high, stale }: { points: RatePoint[]; high: bigint | null; stale: boolean }) {
-  const [at, setAt] = useState<number | null>(null);
-  const plot = useRef<HTMLDivElement>(null);
-
   const values = points.map((p) => toFloat(p.rate));
-  const highValue = high === null ? null : toFloat(high);
-  let lo = Math.min(...values, highValue ?? Infinity);
-  let hi = Math.max(...values, highValue ?? -Infinity);
-  // Keep a flat line from filling the frame with noise.
-  const minSpan = Math.max(hi * 0.002, 0.0002);
-  if (hi - lo < minSpan) {
-    const mid = (hi + lo) / 2;
-    lo = mid - minSpan / 2;
-    hi = mid + minSpan / 2;
-  }
-  const step = niceStep(hi - lo, 3);
-  lo = Math.floor(lo / step) * step;
-  hi = Math.ceil(hi / step) * step;
-  const ticks: number[] = [];
-  for (let v = lo; v <= hi + step / 2; v += step) ticks.push(v);
-  const decimals = Math.max(2, Math.min(6, Math.ceil(-Math.log10(step))));
-
-  const t0 = points[0].time;
-  const t1 = points[points.length - 1].time;
-  const x = (t: number) => ((t - t0) / Math.max(1, t1 - t0)) * W;
-  const y = (v: number) => H - ((v - lo) / (hi - lo)) * H;
-
-  const line = points.map((p, i) => `${i ? 'L' : 'M'}${x(p.time).toFixed(1)},${y(values[i]).toFixed(1)}`).join('');
-  const area = `${line}L${W},${H}L0,${H}Z`;
-  const last = points.length - 1;
-  const focus = at ?? last;
-  const fx = (x(points[focus].time) / W) * 100;
-  const fy = (y(values[focus]) / H) * 100;
-
-  function pick(e: PointerEvent<HTMLDivElement>) {
-    const box = plot.current?.getBoundingClientRect();
-    if (!box) return;
-    const t = t0 + ((e.clientX - box.left) / box.width) * (t1 - t0);
-    let best = 0;
-    for (let i = 1; i < points.length; i++) {
-      if (Math.abs(points[i].time - t) < Math.abs(points[best].time - t)) best = i;
-    }
-    setAt(best);
-  }
-
-  function step1(e: KeyboardEvent<HTMLDivElement>) {
-    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-      e.preventDefault();
-      const next = focus + (e.key === 'ArrowLeft' ? -1 : 1);
-      setAt(Math.max(0, Math.min(last, next)));
-    } else if (e.key === 'Escape') setAt(null);
-  }
-
+  const from = shortDate(points[0].time);
+  const to = shortDate(points[points.length - 1].time);
   return (
-    <figure className={stale ? 'chart stale' : 'chart'}>
-      <div className="chart-frame">
-        <div className="y-ticks" aria-hidden="true">
-          {ticks.map((v) => (
-            <span key={v} style={{ top: `${(y(v) / H) * 100}%` }}>
-              {v.toFixed(decimals)}
-            </span>
-          ))}
-        </div>
-        <div
-          className="plot"
-          ref={plot}
-          tabIndex={0}
-          role="img"
-          aria-label={`xSTRK rate from ${shortDate(t0)} to ${shortDate(t1)}. Use the arrow keys to read values.`}
-          onPointerMove={pick}
-          onPointerDown={pick}
-          onPointerLeave={() => setAt(null)}
-          onKeyDown={step1}
-          onBlur={() => setAt(null)}
-        >
-          <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" aria-hidden="true">
-            {ticks.map((v) => (
-              <line key={v} className="gridline" x1="0" x2={W} y1={y(v)} y2={y(v)} />
-            ))}
-            {highValue !== null && <line className="ref-line" x1="0" x2={W} y1={y(highValue)} y2={y(highValue)} />}
-            <path className="rate-area" d={area} />
-            <path className="rate-line" d={line} />
-            {at !== null && <line className="cross" x1={x(points[focus].time)} x2={x(points[focus].time)} y1="0" y2={H} />}
-          </svg>
-          <span className="end-dot" style={{ left: `${fx}%`, top: `${fy}%` }} aria-hidden="true" />
-          <span
-            className={at === null ? 'tip hidden' : fx > 75 ? 'tip left' : fx < 25 ? 'tip right' : 'tip'}
-            style={{ left: `${fx}%` }}
-            aria-hidden="true"
-          >
-            {at !== null && (
-              <>
-                <strong className="num">{values[focus].toFixed(decimals + 1)}</strong>
-                <span>{shortDate(points[focus].time)}</span>
-              </>
-            )}
-          </span>
-          {highValue !== null && (
-            <span className="reference-label" style={{ top: `${(y(highValue) / H) * 100}%` }}>
-              High {highValue.toFixed(4)}
-            </span>
-          )}
-        </div>
-        <span className="sr-only" aria-live="polite">
-          {at === null ? '' : `${values[focus].toFixed(decimals + 1)} STRK on ${shortDate(points[focus].time)}`}
-        </span>
-        <div className="x-ticks" aria-hidden="true">
-          <span>{shortDate(t0)}</span>
-          <span>{shortDate(t1)}</span>
-        </div>
-      </div>
-    </figure>
+    <Chart
+      xs={points.map((p) => p.time)}
+      lines={[{ tone: 'float', values, filled: true }]}
+      level={high === null ? null : { value: toFloat(high), label: `High ${toFloat(high).toFixed(4)}` }}
+      yText={(v, places) => v.toFixed(Math.max(2, places))}
+      ends={[from, to]}
+      label={`xSTRK rate from ${from} to ${to}.`}
+      tip={(i) => (
+        <>
+          <strong className="num">{values[i].toFixed(5)}</strong>
+          <span>{shortDate(points[i].time)}</span>
+        </>
+      )}
+      say={(i) => `${values[i].toFixed(5)} STRK on ${shortDate(points[i].time)}`}
+      stale={stale}
+    />
   );
 }
 
