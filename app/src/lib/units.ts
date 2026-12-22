@@ -23,6 +23,14 @@ export function formatRounded(value: bigint, digits = 2): string {
   return formatUnits(value + 10n ** BigInt(18 - digits) / 2n, digits);
 }
 
+/** An amount to suggest: rounded down to whole tokens from 10 up, and to two decimals below that. */
+export function suggest(value: bigint): { value: bigint; text: string } {
+  const digits = value >= 10n * ONE ? 0 : 2;
+  const step = 10n ** BigInt(18 - digits);
+  const rounded = (value / step) * step;
+  return { value: rounded, text: formatUnits(rounded, digits) };
+}
+
 /** Plain text for an input field: no separators, no trailing zeros. */
 export function toInputText(value: bigint): string {
   const frac = (value % ONE).toString().padStart(18, '0').replace(/0+$/, '');

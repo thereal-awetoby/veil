@@ -3,6 +3,7 @@ import { ActionPanel, type ActionSub, type ActionTab, type Mode, type PrivateBal
 import { APP_NAME, EXPLORER_URL, FAUCET_URL, NETWORK_NAME, PRIVATE_WALLET_API, SIMULATED_APY, YT_ADDRESS } from './config';
 import { Calculator } from './Calculator';
 import { Market } from './Market';
+import { MoveNotice } from './Move';
 import { Portfolio, type Activity } from './Portfolio';
 import { impliedApy, type PoolState } from './lib/amm';
 import { boardEnabled, loadOffers, type Offer } from './lib/board';
@@ -469,6 +470,8 @@ export function App() {
         </div>
       )}
 
+      {shared && onChain && <MoveNotice key={user ?? ''} {...shared} />}
+
       {!YT_ADDRESS ? (
         <p className="setup">Set YT_ADDRESS in src/config.ts to the deployed YT contract.</p>
       ) : !shared ? (
@@ -601,7 +604,9 @@ function Identity(props: {
 }) {
   const { mode, market, holder, held } = props;
   const pt = held?.pt ?? 0n;
-  const hasPosition = pt > 0n || (held?.yt ?? 0n) > 0n;
+  const yt = held?.yt ?? 0n;
+  const lp = held?.lp ?? 0n;
+  const claimable = held?.claimable ?? 0n;
   const privateMode = mode === 'private';
 
   return (
@@ -615,7 +620,7 @@ function Identity(props: {
         )}
       </div>
 
-      {hasPosition ? (
+      {pt > 0n ? (
         <>
           <div className="identity-label">Due on {formatDate(market.expiry)}</div>
           <div className="identity-figure">
@@ -623,9 +628,9 @@ function Identity(props: {
           </div>
           <div className="identity-meta">
             <span>
-              {formatUnits(pt, 2)} PT, {formatUnits(held?.yt ?? 0n, 2)} YT
+              {formatUnits(pt, 2)} PT, {formatUnits(yt, 2)} YT
             </span>
-            <span>Yield {formatUnits(held?.claimable ?? 0n, 4)} xSTRK</span>
+            <span>Yield {formatUnits(claimable, 4)} xSTRK</span>
             {props.pool?.paused && <span className="tag">Pool paused</span>}
           </div>
         </>
@@ -638,7 +643,16 @@ function Identity(props: {
           <div className="identity-meta">
             {!props.pool && <span className="tag">Simulated</span>}
             {props.pool?.paused && <span className="tag">Pool paused</span>}
-            <span>{props.connected ? 'Nothing locked yet.' : 'Connect a wallet to lock it.'}</span>
+            {yt > 0n || lp > 0n ? (
+              <>
+                <span>
+                  You hold {[yt > 0n && `${formatUnits(yt, 2)} YT`, lp > 0n && `${formatUnits(lp, 2)} LP`].filter(Boolean).join(' and ')}
+                </span>
+                {claimable > 0n && <span>Yield {formatUnits(claimable, 4)} xSTRK</span>}
+              </>
+            ) : (
+              <span>{props.connected ? 'Nothing locked yet.' : 'Connect a wallet to lock it.'}</span>
+            )}
           </div>
         </>
       )}

@@ -117,7 +117,7 @@ function Summary(p: Props) {
 
 /* Positions */
 
-type ExitPlan = {
+export type ExitPlan = {
   /** PT redeemed together with YT, or alone after maturity. */
   pairs: bigint;
   pairsOut: bigint;
@@ -135,7 +135,7 @@ type ExitPlan = {
  * sell what is left of either one to the pool. After redeeming pairs only one of the two is left,
  * so there is at most one trade and its quote holds.
  */
-function exitPlan(held: Balances, state: MarketState, pool: PoolState | null, at: number): ExitPlan {
+export function exitPlan(held: Balances, state: MarketState, pool: PoolState | null, at: number): ExitPlan {
   const expired = state.expired;
   const pairs = expired ? held.pt : held.pt < held.yt ? held.pt : held.yt;
   const extraPt = expired ? 0n : held.pt - pairs;
@@ -182,6 +182,7 @@ function Positions(p: Props) {
   const tradable = !!pool && !pool.paused && !state.expired;
   const ptOut = tradable && held.pt > 0n ? quote(() => quoteSellPt(pool, state.index, at, held.pt)) : null;
   const ytOut = tradable && held.yt > 0n ? quote(() => quoteSellYt(pool, state.index, at, held.yt)) : null;
+  const noQuote = pool?.paused ? 'Pool paused' : tradable ? 'Too much for the pool at once' : '–';
   const pairs = state.expired ? held.pt : held.pt < held.yt ? held.pt : held.yt;
   const hasPosition = held.pt > 0n || held.yt > 0n || held.claimable > 0n;
 
@@ -211,7 +212,7 @@ function Positions(p: Props) {
             </Fact>
             {!state.expired && (
               <Fact term="Sells now for">
-                {ptOut !== null ? `${formatRounded(ptOut, 2)} xSTRK, ${asStrk(ptOut)} STRK` : pool?.paused ? 'Pool paused' : '–'}
+                {ptOut !== null ? `${formatRounded(ptOut, 2)} xSTRK, ${asStrk(ptOut)} STRK` : noQuote}
               </Fact>
             )}
           </dl>
@@ -255,7 +256,7 @@ function Positions(p: Props) {
             </Fact>
             {!state.expired && (
               <Fact term="Sells now for">
-                {ytOut !== null ? `${formatRounded(ytOut, 4)} xSTRK, ${asStrk(ytOut)} STRK` : pool?.paused ? 'Pool paused' : '–'}
+                {ytOut !== null ? `${formatRounded(ytOut, 4)} xSTRK, ${asStrk(ytOut)} STRK` : noQuote}
               </Fact>
             )}
           </dl>

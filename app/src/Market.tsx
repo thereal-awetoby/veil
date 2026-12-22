@@ -545,7 +545,7 @@ function OwnerControls(p: ActionProps) {
         ))}
       </dl>
       <p className="fine">
-        The same checks run every hour from GitHub, which emails you when one fails. See Operations in the README.
+        A few times a day the same checks run from GitHub, which emails you when one fails. See Operations in the README.
       </p>
       {treasuryInterest !== null && treasuryInterest > 0n && (
         <div className="offer-tip">
@@ -609,7 +609,7 @@ function guardianText(guardians: string[], me: string): string {
 
 type Health = { name: string; value: string; ok: boolean };
 
-/** What the hourly monitor checks, read here from the state the app already has. */
+/** What the monitor checks, read here from the state the app already has. */
 function healthChecks(p: ActionProps, owners: Owners, me: string): Health[] {
   const { state, pool, market } = p;
   const list: Health[] = [];

@@ -19,7 +19,7 @@ The app runs at https://awetoby.asgaya.org/veil/. The market matures on 30 June 
 
 Deployed on 18 December 2026 over Endur's Sepolia xSTRK, with two-step ownership and the guardian role, and seeded with 50 STRK at a 6.3% fixed rate. The owner and treasury is `0x01c24c047ab832c9ede0585a0f410d85f575bcf63ca2b1c3dd0718c285bc80fe`, and no guardian is set yet.
 
-The first deployment, from earlier on 18 December 2026, is retired. Its pool is `0x005fd95ac83714140a4b02fef923363dc5d3d2667c881d773021375e73c42da1`; positions there can still be withdrawn and redeemed by calling the contracts directly.
+The first deployment, from earlier on 18 December 2026, is retired. Its pool is `0x005fd95ac83714140a4b02fef923363dc5d3d2667c881d773021375e73c42da1`; a wallet that still holds something there gets a Move it notice in the app, which takes it out and adds it to the current pool in one transaction.
 
 ## How it works
 
@@ -118,7 +118,7 @@ When the owner wallet is connected, the Market tab shows owner controls: pause o
 - **A guardian for a fast pause.** Pausing from a multisig needs several signers. Set a guardian: one wallet, kept apart from the multisig's signers, that can pause the pool and lower the cap at once. It cannot undo either, so a stolen guardian key can stop trading but not move funds or change fees.
 - **An audit.** The contracts are not audited.
 - **A low cap.** Start with a small `supply_cap` and raise it as the contracts prove out.
-- **Monitoring.** Point the monitor below at the mainnet addresses and a mainnet RPC.
+- **Monitoring.** Point the monitor below at the mainnet addresses and a mainnet RPC, and run it from something that is always on. GitHub's schedule leaves gaps of hours.
 - **The app.** Set the mainnet addresses, `EXPLORER_URL`, an RPC that serves events and old blocks, and leave `FAUCET_URL` empty.
 
 ### Emergencies
@@ -142,7 +142,7 @@ sncast --account dev invoke --network sepolia --contract-address <MARKET_ADDRESS
 
 ### Monitoring
 
-`.github/workflows/monitor.yml` reads the Sepolia contracts every hour, and on demand from the Actions tab. A run fails when something needs the owner, and GitHub emails whoever last changed the schedule in that file. Each run lists its checks in the run summary:
+`.github/workflows/monitor.yml` reads the Sepolia contracts on a schedule, and on demand from the Actions tab. It asks GitHub for three runs an hour, but GitHub starts scheduled runs late and skips some: in its first three days, an hourly schedule ran every 3 to 10 hours. A run fails when something needs the owner, and GitHub emails whoever last changed the schedule in that file. Each run lists its checks in the run summary:
 
 - the pool is trading, unless `EXPECT_PAUSED` is set to `'true'` in the workflow while it is paused on purpose
 - the owner of SY, YT and Market, and the treasury of YT and Market, are the expected addresses
@@ -169,6 +169,7 @@ Set the deployed addresses in `app/src/config.ts`:
 - `MARKET_ADDRESS` and `ROUTER_ADDRESS`: turn on the pool. Leave them empty to show a simulated rate, with Lock splitting deposits into PT and YT.
 - `BOARD_ADDRESS`: turns on PT offers.
 - `POOL_START_BLOCK`: the block the pool was deployed in. The Market tab reads trades from there on.
+- `RETIRED`: an earlier deployment of the same market. The app offers to move whatever a connected wallet still holds there. Set it to `null` for none.
 
 `DAPP_NAME` picks each user's shadow account. Do not change it once people use private mode.
 

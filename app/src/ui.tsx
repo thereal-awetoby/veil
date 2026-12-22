@@ -133,19 +133,23 @@ export function PairMark({ size = 32 }: { size?: number }) {
 export function Sheet(props: { title: string; onClose: () => void; children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
   const { onClose } = props;
+  // Read through a ref, so the effect runs once: a refresh behind the sheet must not move the
+  // focus out of the field being typed in, which closes the keyboard on a phone.
+  const close = useRef(onClose);
+  close.current = onClose;
 
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     ref.current?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') close.current();
     };
     window.addEventListener('keydown', onKey);
     return () => {
       window.removeEventListener('keydown', onKey);
       previous?.focus();
     };
-  }, [onClose]);
+  }, []);
 
   return createPortal(
     <div className="scrim" onClick={onClose}>

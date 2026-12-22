@@ -229,15 +229,18 @@ export type Balances = {
   lp: bigint;
 };
 
+/** The router's refunds can leave a few wei of a token behind. Less than a millionth counts as none. */
+const orNone = (amount: bigint) => (amount < ONE / 1_000_000n ? 0n : amount);
+
 export async function loadBalances(m: Market, user: string): Promise<Balances> {
-  const balance = async (token: string) => readU256(await read(token, 'balance_of', [user]));
+  const balance = async (token: string) => orNone(readU256(await read(token, 'balance_of', [user])));
   const [strk, xstrk, sy, pt, yt, claimable, lp] = await Promise.all([
     balance(m.strk),
     balance(m.xstrk),
     balance(m.sy),
     balance(m.pt),
     balance(m.yt),
-    readClaimable(m, user),
+    readClaimable(m, user).then(orNone),
     m.pool ? balance(m.pool) : Promise.resolve(0n),
   ]);
   return { strk, xstrk, sy, pt, yt, claimable, lp };
