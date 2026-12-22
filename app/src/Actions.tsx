@@ -9,6 +9,8 @@ import {
   quoteBuyPt,
   quoteSellPt,
   quoteSellYt,
+  roomToLock,
+  smallLockApy,
   ytBreakEven,
   ytCost,
   ytForSy,
@@ -44,6 +46,7 @@ import {
   formatRounded,
   formatUnits,
   parseUnits,
+  suggest,
   toInputText,
 } from './lib/units';
 import { TakeOffer } from './Offers';
@@ -244,10 +247,15 @@ export function useSpend(p: ActionProps) {
     return { kind: 'private', actions: spendInShadow(holder, source.token, amount ?? 0n, calls, source.fromShadow) };
   }
 
-  return { source, isStrk, amount, sy, strkValue, over, box, sheet, exactSy, wrap, clear: () => setText('') };
+  /** Types an amount worth `strk` STRK, in the token being paid with. */
+  const fill = (strk: bigint) => setText(toInputText(isStrk ? strk : suggest((strk * ONE) / p.state.rate).value));
+
+  return { source, isStrk, amount, sy, strkValue, over, box, sheet, exactSy, wrap, fill, clear: () => setText('') };
 }
 
 /* Lock */
+
+const TOO_LARGE = 'Too large for the pool right now.';
 
 function LockForm(p: ActionProps) {
   const { market, state, mode, pool } = p;
@@ -268,16 +276,14 @@ function LockForm(p: ActionProps) {
   // The pool stops selling PT near its limit. Past that, most of the deposit would come back.
   const capped = fill !== null && fill.pt > 0n && fill.used * 1000n < spend.sy * 999n;
   const quote = fill && !capped ? less(fill.pt, SLIPPAGE_BPS.buyPt) : null;
-  // What a very small lock gets: the pool rate after fees, before a trade moves it.
   const smallRate = useMemo(() => {
     if (!pool) return null;
     try {
-      const sy = ONE / 1000n;
-      return lockedApy((sy * state.rate) / ONE, ptForSy(pool, state.index, now(), sy), market.expiry, now());
+      return smallLockApy(pool, state.index, state.rate, now());
     } catch {
       return null;
     }
-  }, [pool, state.index, state.rate, market.expiry]);
+  }, [pool, state.index, state.rate]);
 
   const lockRate = quote ? lockedApy(spend.strkValue, quote, market.expiry, at) : null;
   // Near its limit the pool sells PT for about 1 STRK, which locks nothing.
@@ -296,9 +302,21 @@ function LockForm(p: ActionProps) {
   else if (spend.amount !== null && spend.amount > 0n) {
     if (spend.over) problem = `More than your ${spend.source.where.toLowerCase()} holds.`;
     else if (spend.sy > state.capLeft) problem = `Over the deposit cap. ${formatUnits(state.capLeft, 2)} xSTRK left.`;
-    else if (live && !fits) problem = 'Too large for the pool right now.';
+    else if (live && !fits) problem = TOO_LARGE;
   }
   const moved = problem === null && tradeRate !== null && smallRate !== null && smallRate - tradeRate > 0.005;
+  // When the pool cannot take the amount, say what it can take at a rate worth having.
+  const tooLarge = problem === TOO_LARGE;
+  const room = useMemo(() => {
+    if (!tooLarge || !pool) return null;
+    try {
+      const most = roomToLock(pool, state.index, state.rate, now(), SLIPPAGE_BPS.buyPt);
+      const amount = suggest(most?.strk ?? 0n);
+      return most && amount.value > 0n ? { ...amount, apy: most.apy } : null;
+    } catch {
+      return null;
+    }
+  }, [tooLarge, pool, state.index, state.rate]);
 
   // An offer that locks more than this lock would, or than a small lock with no amount yet.
   const [taking, setTaking] = useState<Offer | null>(null);
@@ -355,6 +373,14 @@ function LockForm(p: ActionProps) {
         )}
       </dl>
       {problem && <p className="problem">{problem}</p>}
+      {room && (
+        <p className="hint">
+          Up to {room.text} STRK locks {formatRate(room.apy)} a year or more.{' '}
+          <button type="button" className="text-button" onClick={() => spend.fill(room.value)}>
+            Use {room.text} STRK
+          </button>
+        </p>
+      )}
       {moved && <p className="hint">This amount moves the pool's rate. Smaller amounts lock closer to the pool rate.</p>}
       {FAUCET_URL && mode === 'public' && p.canSign && p.held && p.held.strk === 0n && p.held.xstrk === 0n && (
         <p className="hint">
@@ -457,7 +483,7 @@ function BuyYt(p: ActionProps & { pool: PoolState }) {
   if (state.expired) problem = 'This market has matured.';
   else if (pool.paused) problem = 'The pool is paused for now.';
   else if (spend.over) problem = `More than your ${spend.source.where.toLowerCase()} holds.`;
-  else if (spend.amount !== null && spend.amount > 0n && quote === null) problem = 'Too large for the pool right now.';
+  else if (spend.amount !== null && spend.amount > 0n && quote === null) problem = TOO_LARGE;
   const ready = p.canSign && !!p.holder && !!quote && problem === null;
 
   async function submit() {
@@ -525,7 +551,7 @@ function SellYt(p: ActionProps & { pool: PoolState }) {
   if (state.expired) problem = 'This market has matured.';
   else if (pool.paused) problem = 'The pool is paused for now.';
   else if (p.user && amount !== null && amount > yt) problem = 'More YT than you hold.';
-  else if (out === null) problem = 'Too large for the pool right now.';
+  else if (out === null) problem = TOO_LARGE;
   const ready = p.canSign && !!p.holder && amount !== null && amount > 0n && !!out && problem === null;
 
   async function submit() {
@@ -599,7 +625,7 @@ function SellPt(p: ActionProps & { pool: PoolState }) {
   let problem: string | null = null;
   if (pool.paused) problem = 'The pool is paused for now. You can still redeem PT + YT.';
   else if (p.user && amount !== null && amount > pt) problem = 'More PT than you hold.';
-  else if (out === null) problem = 'Too large for the pool right now.';
+  else if (out === null) problem = TOO_LARGE;
   const ready = p.canSign && !!p.holder && amount !== null && amount > 0n && !!out && problem === null;
 
   async function submit() {

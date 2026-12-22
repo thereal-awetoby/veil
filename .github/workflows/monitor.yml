@@ -1,11 +1,12 @@
-# Reads the Sepolia market every hour and fails when something needs the owner.
+# Reads the Sepolia market on a schedule and fails when something needs the owner.
 # A failed run is the alert: GitHub notifies the person who last changed this schedule.
 name: Monitor the Sepolia market
 
 on:
   schedule:
-    # Every hour, at 17 minutes past.
-    - cron: '17 * * * *'
+    # GitHub starts scheduled runs late and skips some: asked for one an hour, it ran one every
+    # 3 to 10 hours. Asking for three an hour is meant to close those gaps.
+    - cron: '7,27,47 * * * *'
   workflow_dispatch:
 
 permissions: {}

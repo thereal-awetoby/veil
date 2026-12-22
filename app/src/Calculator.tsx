@@ -1,8 +1,8 @@
 import { useMemo, useState, type ChangeEvent } from 'react';
 import type { ActionProps } from './Actions';
 import { SIMULATED_APY, SLIPPAGE_BPS } from './config';
-import { impliedApy, less, lockedApy, lpEarnings, ptForSy, quoteBuyPt, ytCost, ytForSy } from './lib/amm';
-import { ONE, formatDate, formatPercent, formatRate, parseUnits, toFloat } from './lib/units';
+import { impliedApy, less, lockedApy, lpEarnings, ptForSy, quoteBuyPt, roomToLock, ytCost, ytForSy } from './lib/amm';
+import { ONE, formatDate, formatPercent, formatRate, parseUnits, suggest, toFloat } from './lib/units';
 
 const YEAR = 365 * 86400;
 
@@ -57,6 +57,18 @@ export function Calculator(p: ActionProps) {
   }, [pool, amount, state.expired, state.rate, state.index]);
 
   const lockRate = quotes?.lock ? lockedApy(amount, quotes.lock, market.expiry, at) : null;
+  const locks = lockRate !== null && lockRate > 0;
+  // The amount to suggest when this one is too large to lock, as in the Lock form.
+  const room = useMemo(() => {
+    if (!pool || amount === 0n || state.expired || locks) return null;
+    try {
+      const most = roomToLock(pool, state.index, state.rate, Math.floor(Date.now() / 1000), SLIPPAGE_BPS.buyPt);
+      const lockable = suggest(most?.strk ?? 0n);
+      return lockable.value > 0n && lockable.value < amount ? lockable.text : null;
+    } catch {
+      return null;
+    }
+  }, [pool, amount, state.expired, state.index, state.rate, locks]);
   const lpRate = pool && !state.expired ? lpEarnings(pool, state.rate, at, assumed).total : null;
   const empty = amount === 0n;
   const tooLarge = empty ? 'Enter an amount' : 'Too large for the pool now';
@@ -64,8 +76,8 @@ export function Calculator(p: ActionProps) {
     {
       id: 'lock',
       name: 'Lock the fixed rate',
-      due: quotes?.lock && lockRate !== null && lockRate > 0 ? toFloat(quotes.lock) : null,
-      note: lockRate !== null && lockRate > 0 ? `${formatRate(lockRate)} a year, fixed` : pool ? tooLarge : 'No pool yet',
+      due: quotes?.lock && locks ? toFloat(quotes.lock) : null,
+      note: locks ? `${formatRate(lockRate)} a year, fixed` : room ? `Too large for the pool now. Try ${room} STRK or less` : pool ? tooLarge : 'No pool yet',
     },
     { id: 'hold', name: 'Hold xSTRK', due: strk * (1 + growth), note: `${formatRate(assumed)} a year, if it holds` },
     {
@@ -162,7 +174,7 @@ export function Calculator(p: ActionProps) {
         ))}
       </div>
       <p className="fine">
-        {lockRate !== null && lockRate > 0
+        {locks
           ? `Locking beats holding xSTRK if xSTRK yields less than ${formatRate(lockRate)} a year until maturity. `
           : ''}
         Only the lock is fixed. The others move with the xSTRK yield, and YT can return less than you paid.

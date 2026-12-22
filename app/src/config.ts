@@ -13,6 +13,19 @@ export const POOL_START_BLOCK = 19847343;
 export const BOARD_ADDRESS: string = '0x051ae29a4b24d5f6b370c2b1dc190a3ef14b3184329d3d9c984ba9b95ec8fc14';
 
 /**
+ * The first deployment, in use until 18 December 2026. A wallet that still holds something there
+ * is offered a move to the current pool. Same xSTRK and maturity. Set to null to stop looking.
+ */
+export const RETIRED: { yt: string; pt: string; sy: string; pool: string; router: string; board: string } | null = {
+  yt: '0x043cfebe7f3f76f7ccdcd0c4955607a63f5bb359976a4660b7b8186533b6db59',
+  pt: '0x0293d86a8051903a0ad51766a78b33a6c521856e659cdda0cb8fe9b1fa735820',
+  sy: '0x054fe5d9ca9198fb4bcc29f7027a0c09cedf2be437a924cd9c5bdcaf45295dc0',
+  pool: '0x005fd95ac83714140a4b02fef923363dc5d3d2667c881d773021375e73c42da1',
+  router: '0x00b5eae5bd3c89f9e64c8f6939316edcb93d13718b83ebd6770cdadac42a79df',
+  board: '0x0140f1db400596fa99d7841b65b15bb4555d6aa0958a073153c17e31543f0147',
+};
+
+/**
  * Slippage limits in basis points. Buying PT or YT asks for this much less than the quote, and
  * the router sends back what the pool did not need as xSTRK.
  */

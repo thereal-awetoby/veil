@@ -156,6 +156,30 @@ export function ptForSy(s: PoolState, index: bigint, now: number, sy: bigint): b
   return largest((pt) => quoteBuyPt(s, index, now, pt) <= sy, s.totalPt);
 }
 
+/** Rate a very small lock gets: the pool's rate after fees, before a trade moves it. `rate` is STRK per xSTRK. */
+export function smallLockApy(s: PoolState, index: bigint, rate: bigint, now: number): number {
+  const sy = ONE / 1000n;
+  return lockedApy((sy * rate) / ONE, ptForSy(s, index, now, sy), s.expiry, now);
+}
+
+/**
+ * The most STRK the pool still locks at half the rate of a very small lock or better, and that
+ * rate. `marginBps` comes off the PT, as in the Lock form. Null when it cannot lock any.
+ */
+export function roomToLock(
+  s: PoolState,
+  index: bigint,
+  rate: bigint,
+  now: number,
+  marginBps: bigint,
+): { strk: bigint; apy: number } | null {
+  const apy = smallLockApy(s, index, rate, now) / 2;
+  if (!(apy > 0)) return null;
+  const cost = (pt: bigint) => (quoteBuyPt(s, index, now, pt) * rate) / ONE;
+  const pt = largest((x) => lockedApy(cost(x), less(x, marginBps), s.expiry, now) >= apy, s.totalPt);
+  return pt > 0n ? { strk: cost(pt), apy } : null;
+}
+
 /** SY needed to buy `yt` YT through the router: mint cost minus what the PT sells for. */
 export function ytCost(s: PoolState, index: bigint, now: number, yt: bigint): bigint {
   return (yt * ONE + index - 1n) / index - quoteSellPt(s, index, now, yt);

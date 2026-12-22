@@ -14,13 +14,13 @@ const word = (r: string[], i: number) => BigInt(r[i]) + (BigInt(r[i + 1]) << 128
 export const boardEnabled = () => BOARD_ADDRESS !== '';
 
 /** Open offers, cheapest first: the best fixed rate is at the top. */
-export async function loadOffers(): Promise<Offer[]> {
-  if (!BOARD_ADDRESS) return [];
-  const count = Number(BigInt((await provider.callContract({ contractAddress: BOARD_ADDRESS, entrypoint: 'offer_count', calldata: [] }))[0]));
+export async function loadOffers(board = BOARD_ADDRESS): Promise<Offer[]> {
+  if (!board) return [];
+  const count = Number(BigInt((await provider.callContract({ contractAddress: board, entrypoint: 'offer_count', calldata: [] }))[0]));
   const offers: Offer[] = [];
   for (let start = 0; start < count; start += PAGE) {
     const r = await provider.callContract({
-      contractAddress: BOARD_ADDRESS,
+      contractAddress: board,
       entrypoint: 'offers',
       calldata: [`0x${start.toString(16)}`, `0x${Math.min(count, start + PAGE).toString(16)}`],
     });
@@ -69,6 +69,6 @@ export function fillCalls(strk: string, offer: Offer, pt: bigint): Call[] {
   ];
 }
 
-export function cancelCalls(offer: Offer): Call[] {
-  return [{ contractAddress: BOARD_ADDRESS, entrypoint: 'cancel', calldata: [`0x${offer.id.toString(16)}`] }];
+export function cancelCalls(offer: Offer, board = BOARD_ADDRESS): Call[] {
+  return [{ contractAddress: board, entrypoint: 'cancel', calldata: [`0x${offer.id.toString(16)}`] }];
 }
