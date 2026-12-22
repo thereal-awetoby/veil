@@ -119,7 +119,7 @@ When the owner wallet is connected, the Market tab shows owner controls: pause o
 - **An audit.** The contracts are not audited.
 - **A low cap.** Start with a small `supply_cap` and raise it as the contracts prove out.
 - **Monitoring.** Point the monitor below at the mainnet addresses and a mainnet RPC, and run it from something that is always on. GitHub's schedule leaves gaps of hours.
-- **The app.** Set the mainnet addresses, `EXPLORER_URL`, an RPC that serves events and old blocks, and leave `FAUCET_URL` empty.
+- **The app.** Set the mainnet addresses, `ANONYMIZER_ADDRESS`, `NETWORK_NAME`, `CHAIN_ID`, `EXPLORER_URL` and an RPC that serves events and old blocks. Set `RATE_SOURCE` to `null` and leave `FAUCET_URL` empty.
 
 ### Emergencies
 
@@ -169,6 +169,7 @@ Set the deployed addresses in `app/src/config.ts`:
 - `MARKET_ADDRESS` and `ROUTER_ADDRESS`: turn on the pool. Leave them empty to show a simulated rate, with Lock splitting deposits into PT and YT.
 - `BOARD_ADDRESS`: turns on PT offers.
 - `POOL_START_BLOCK`: the block the pool was deployed in. The Market tab reads trades from there on.
+- `RATE_SOURCE`: where the xSTRK rate chart, the yield comparison and the calculator read xSTRK from. xSTRK earns nothing on Sepolia, so they use mainnet's, labelled as such, and fall back to Sepolia's when it cannot be read. Trades always use this network's rate.
 - `RETIRED`: an earlier deployment of the same market. The app offers to move whatever a connected wallet still holds there. Set it to `null` for none.
 
 `DAPP_NAME` picks each user's shadow account. Do not change it once people use private mode.

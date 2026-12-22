@@ -1,9 +1,18 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { Call } from 'starknet';
-import { Fact, KeepChoice, type ActionProps, type ActionSub, type ActionTab } from './Actions';
-import { EXPLORER_URL, SLIPPAGE_BPS } from './config';
-import { RemoveLiquidity } from './Market';
-import { less, lpEarnings, ptPrice, quoteRemoveLiquidity, quoteSellPt, quoteSellYt, type PoolState } from './lib/amm';
+import { Fact, KeepChoice, Primary, earnsNothing, underText, type ActionProps, type ActionSub, type ActionTab } from './Actions';
+import { EXPLORER_URL, NETWORK_NAME, SLIPPAGE_BPS } from './config';
+import { AddLiquidity, RemoveLiquidity } from './Market';
+import {
+  fairSy,
+  less,
+  lpEarnings,
+  ptPrice,
+  quoteRemoveLiquidity,
+  quoteSellPt,
+  quoteSellYt,
+  type PoolState,
+} from './lib/amm';
 import {
   claimCalls,
   loadMarketState,
@@ -19,8 +28,19 @@ import {
   type Balances,
   type MarketState,
 } from './lib/chain';
+import { Stop, holdTo } from './lib/errors';
 import { moveToPrivate, runInShadow } from './lib/private';
-import { ONE, daysUntil, formatDate, formatPercent, formatRate, formatRounded, formatUnits } from './lib/units';
+import {
+  ONE,
+  daysUntil,
+  formatDate,
+  formatFloat,
+  formatPercent,
+  formatRate,
+  formatRounded,
+  formatSmall,
+  formatUnits,
+} from './lib/units';
 import { IconOut, Sheet, TokenMark, type TokenKind } from './ui';
 
 export type Activity = {
@@ -34,7 +54,6 @@ export type Activity = {
 type Props = ActionProps & {
   open: (tab: ActionTab, side?: ActionSub | null) => void;
   activity: Activity[];
-  showMarket: () => void;
 };
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -52,6 +71,11 @@ export function Portfolio(p: Props) {
   }
   return (
     <>
+      {!p.held && (
+        <div className="empty">
+          <p className="flush">Reading what {p.mode === 'private' ? 'your shadow account' : 'your wallet'} holds…</p>
+        </div>
+      )}
       <Summary {...p} />
       <Positions {...p} />
       <Holdings {...p} />
@@ -166,7 +190,7 @@ export function exitPlan(held: Balances, state: MarketState, pool: PoolState | n
 
 function Positions(p: Props) {
   const { held, state, pool, market } = p;
-  const [sheet, setSheet] = useState<'exit' | 'withdraw' | null>(null);
+  const [sheet, setSheet] = useState<'exit' | 'add' | 'withdraw' | null>(null);
   if (!held) return null;
   const at = now();
   const due = formatDate(market.expiry);
@@ -174,7 +198,8 @@ function Positions(p: Props) {
   const busy = !p.canSign;
   const quote = (f: () => bigint) => {
     try {
-      return f();
+      const out = f();
+      return out >= 0n ? out : null;
     } catch {
       return null;
     }
@@ -279,7 +304,9 @@ function Positions(p: Props) {
         </PositionCard>
       )}
 
-      {held.lp > 0n && pool && <LpCard {...p} pool={pool} withdraw={() => setSheet('withdraw')} />}
+      {held.lp > 0n && pool && (
+        <LpCard {...p} pool={pool} add={() => setSheet('add')} withdraw={() => setSheet('withdraw')} />
+      )}
 
       {hasPosition && (
         <section className="list exit" aria-label="Exit">
@@ -300,6 +327,11 @@ function Positions(p: Props) {
       {sheet === 'exit' && (
         <Sheet title="Exit all" onClose={() => setSheet(null)}>
           <ExitAll {...p} done={() => setSheet(null)} />
+        </Sheet>
+      )}
+      {sheet === 'add' && pool && (
+        <Sheet title="Add liquidity" onClose={() => setSheet(null)}>
+          <AddLiquidity {...p} pool={pool} activity={null} done={() => setSheet(null)} />
         </Sheet>
       )}
       {sheet === 'withdraw' && pool && (
@@ -333,6 +365,9 @@ function PositionCard(props: { kind: TokenKind; title: string; amount: bigint; u
 function YieldPace(p: Props & { yt: bigint }) {
   const { state, pace, market } = p;
   if (pace === null) return null;
+  if (earnsNothing(p)) {
+    return <p className="fine">On {NETWORK_NAME} xSTRK earns nothing, so this YT earns nothing. On {p.elsewhere} it would.</p>;
+  }
   if (pace <= 0) {
     return <p className="fine">xSTRK earned nothing over the last month, so this YT earned nothing either.</p>;
   }
@@ -342,13 +377,13 @@ function YieldPace(p: Props & { yt: bigint }) {
   const toMaturity = (Number(p.yt) / 1e18) * (Math.pow(1 + pace, days / 365) - 1) * kept;
   return (
     <p className="fine">
-      At last month's xSTRK pace, {formatRate(pace)} a year, it earns about {perMonth.toFixed(2)} STRK a month, or{' '}
-      {toMaturity.toFixed(2)} STRK by maturity, after the {formatPercent(state.feeRate)} fee.
+      At last month's xSTRK pace, {formatRate(pace)} a year, it earns about {formatFloat(perMonth)} STRK a month, or{' '}
+      {formatFloat(toMaturity)} STRK by maturity, after the {formatPercent(state.feeRate)} fee.
     </p>
   );
 }
 
-function LpCard(p: Props & { pool: PoolState; withdraw: () => void }) {
+function LpCard(p: Props & { pool: PoolState; add: () => void; withdraw: () => void }) {
   const { held, pool, state, pace } = p;
   const lp = held?.lp ?? 0n;
   const out = quoteRemoveLiquidity(pool, lp);
@@ -363,7 +398,7 @@ function LpCard(p: Props & { pool: PoolState; withdraw: () => void }) {
       </dl>
       <div className="position-actions">
         {!state.expired && (
-          <button type="button" className="pill" disabled={pool.paused} onClick={p.showMarket}>
+          <button type="button" className="pill" disabled={pool.paused} onClick={p.add}>
             Add
           </button>
         )}
@@ -384,21 +419,26 @@ function ExitAll(p: Props & { done: () => void }) {
   const leftPt = plan.sellPt > 0n && plan.ptOut === null ? plan.sellPt : 0n;
   const leftYt = plan.sellYt > 0n && plan.ytOut === null ? plan.sellYt : 0n;
   const ready = p.canSign && !!p.holder && plan.total > 0n;
+  // How far the sale of what has no pair pays under the pool's current price.
+  const sale = (plan.ptOut ?? 0n) + (plan.ytOut ?? 0n);
+  const fair = pool && sale > 0n ? fairSy(pool, state.index, now(), plan.sellPt, plan.sellYt) : 0n;
+  const under = fair > 0n ? 1 - Number((sale * 10000n) / fair) / 10000 : 0;
 
   async function submit() {
     const holder = p.holder;
     const user = p.user;
-    if (!holder || !user) return;
+    if (!holder || !user || !held || !plan) return;
     const ok = await p.run('Exit all', async () => {
       const [latest, fresh] = await Promise.all([loadMarketState(market), market.pool ? loadPoolState(market.pool) : Promise.resolve(null)]);
-      const current = exitPlan(held!, latest, fresh, now());
+      const current = exitPlan(held, latest, fresh, now());
+      holdTo(current.total, plan.total, SLIPPAGE_BPS.sell);
       const calls: Call[] = [];
       // Redeem first: it settles the yield, which the claim then pays out with the rest.
       if (current.pairs > 0n) calls.push(...redeemCalls(market, holder, current.pairs, syFromPy(current.pairs, latest.index)));
       if (current.claim > 0n) calls.push(...claimCalls(market, holder, await readClaimable(market, holder)));
       if (current.ptOut !== null) calls.push(...sellPtCalls(market, holder, current.sellPt, less(current.ptOut, SLIPPAGE_BPS.sell)));
       if (current.ytOut !== null) calls.push(...sellYtCalls(market, holder, current.sellYt, less(current.ytOut, SLIPPAGE_BPS.sell)));
-      if (calls.length === 0) throw new Error('There is nothing to exit right now.');
+      if (calls.length === 0) throw new Stop('There is nothing to exit right now.');
       return mode === 'private' ? { kind: 'private', actions: runInShadow(market, user, calls, keep) } : { kind: 'public', calls };
     });
     if (ok) p.done();
@@ -434,9 +474,8 @@ function ExitAll(p: Props & { done: () => void }) {
         </p>
       )}
       {mode === 'private' && <KeepChoice keep={keep} setKeep={setKeep} />}
-      <button type="button" className="primary" disabled={!ready} onClick={() => void submit()}>
-        Exit all
-      </button>
+      <Primary p={p} label="Exit all" disabled={!ready} onClick={() => void submit()} />
+      {under > (plan.ptOut !== null ? 0.02 : 0.1) && <p className="hint">{underText(under)}</p>}
       <p className="fine">
         Selling uses a {Number(SLIPPAGE_BPS.sell) / 100}% price limit. Pool liquidity is not touched.
         {state.expired ? '' : ' Selling before maturity gives up the fixed rate for the time left.'}
@@ -559,7 +598,7 @@ function TokenRow(props: {
       <div className="token-name">
         <span>{props.name}</span>
         {props.worth !== undefined && props.amount !== null && props.amount > 0n && (
-          <span className="faint">{formatUnits(props.worth, 2)} STRK</span>
+          <span className="faint">{formatSmall(props.worth)} STRK</span>
         )}
         {props.note && <span className="faint">{props.note}</span>}
       </div>

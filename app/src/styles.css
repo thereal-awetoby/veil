@@ -98,6 +98,11 @@ html {
   background: var(--night);
 }
 
+/* The page behind an open sheet stays where it is. */
+html:has(.scrim) {
+  overflow: hidden;
+}
+
 body {
   margin: 0;
   color: var(--bone);
@@ -389,6 +394,11 @@ h2 {
   color: var(--ash);
 }
 
+.setup p {
+  max-width: 44ch;
+  margin: 0 auto 16px;
+}
+
 .grid {
   display: grid;
   gap: 14px;
@@ -473,6 +483,7 @@ h2 {
   font-size: 48px;
   line-height: 1.06;
   letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
 }
 
 .identity-figure .unit {
@@ -666,6 +677,7 @@ h2 {
 }
 
 .subtab {
+  position: relative;
   padding: 4px 0;
   border: 0;
   border-bottom: 2px solid transparent;
@@ -708,6 +720,8 @@ h2 {
 .amount {
   flex: 1;
   min-width: 0;
+  /* Held steady while longer numbers take a smaller size. */
+  height: 52px;
   padding: 0;
   border: 0;
   outline: none;
@@ -715,6 +729,14 @@ h2 {
   font-family: var(--display);
   font-size: 36px;
   letter-spacing: -0.01em;
+}
+
+.amount.long {
+  font-size: 28px;
+}
+
+.amount.longer {
+  font-size: 21px;
 }
 
 .amount::placeholder {
@@ -733,7 +755,8 @@ h2 {
   border: 0;
   outline: none;
   background: transparent;
-  font-size: 15px;
+  /* Below 16px, iPhones zoom the page in on the field. */
+  font-size: 16px;
   text-overflow: ellipsis;
 }
 
@@ -782,6 +805,7 @@ h2 {
   font-family: var(--display);
   font-size: 32px;
   letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
 }
 
 .facts {
@@ -802,9 +826,11 @@ h2 {
 }
 
 .fact dd {
+  min-width: 0;
   margin: 0;
   text-align: right;
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 
 .primary {
@@ -820,6 +846,12 @@ h2 {
   box-shadow: none;
   cursor: pointer;
   transition: background-color 0.2s;
+  /* Room for the header above it and the tab bar below when a form scrolls it into view. */
+  scroll-margin: 90px 0 calc(96px + env(safe-area-inset-bottom));
+}
+
+.sheet .primary {
+  scroll-margin: 20px 0;
 }
 
 .primary:hover:not(:disabled) {
@@ -934,6 +966,7 @@ h2 {
 }
 
 .text-button {
+  position: relative;
   padding: 0;
   border: 0;
   background: none;
@@ -941,6 +974,24 @@ h2 {
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
+}
+
+/* Small text is easy to miss with a thumb, so what can be tapped reaches past the letters. */
+.text-button::after,
+.subtab::after,
+.chip::after,
+.icon-link::after {
+  content: '';
+  position: absolute;
+  inset: -11px -5px -6px;
+}
+
+.chip::after {
+  inset: -3px 0;
+}
+
+.links .icon-link::after {
+  inset: -4px -5px;
 }
 
 .text-button:disabled {
@@ -968,6 +1019,7 @@ h2 {
 }
 
 .icon-link {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -993,6 +1045,15 @@ h2 {
 .empty p {
   max-width: 34ch;
   margin: 0 auto 16px;
+}
+
+.empty p.flush {
+  margin-bottom: 0;
+}
+
+/* The message left when the app itself fails. */
+.empty.stopped {
+  margin-top: 64px;
 }
 
 .position-actions {
@@ -1036,7 +1097,7 @@ h2 {
 
 /* Label and value pairs in two columns, for short breakdowns. */
 .facts.split {
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px 20px;
   margin: 14px 0 4px;
 }
@@ -1053,6 +1114,7 @@ h2 {
 
 .positions {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   margin-top: 14px;
 }
@@ -1067,15 +1129,23 @@ h2 {
 
 .position-card-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 4px 12px;
   padding: 14px 0 4px;
 }
 
+/* Beside the name while it fits, on its own line when it does not. */
+.position-card-head .token-name {
+  flex: 1 1 170px;
+}
+
 .position-amount {
+  max-width: 100%;
+  margin-left: auto;
   font-size: 20px;
   font-weight: 300;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .position-amount .unit {
@@ -1177,6 +1247,7 @@ h2 {
 }
 
 .chip {
+  position: relative;
   height: 30px;
   padding: 0 12px;
   border: 0;
@@ -1207,7 +1278,11 @@ h2 {
   flex-direction: column;
   align-items: flex-end;
   text-align: right;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+}
+
+.outcome .token-name {
+  min-width: 45%;
 }
 
 .outcome-value .faint,
@@ -1249,7 +1324,13 @@ h2 {
   flex-direction: column;
   align-items: flex-end;
   gap: 6px;
+  min-width: 0;
   text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.token-row .token-name {
+  min-width: 88px;
 }
 
 .token-side .pill {
@@ -1295,6 +1376,7 @@ h2 {
   font-size: 42px;
   line-height: 1.1;
   letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
 }
 
 .range-row {
@@ -1575,7 +1657,7 @@ h2 {
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
-  gap: 4px 14px;
+  gap: 9px 14px;
 }
 
 /* Bottom bar on phones */
@@ -1793,6 +1875,7 @@ h2 {
   max-width: 460px;
   max-height: 92dvh;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 4px 16px calc(20px + env(safe-area-inset-bottom));
   border-radius: 30px 30px 0 0;
   background-color: var(--glass-dense);
@@ -1982,10 +2065,16 @@ h2 {
     margin-top: 16px;
   }
 
+  /* The form stays beside the page. On a short window it scrolls on its own, with its edge light and shadow left whole. */
   .area-action {
     grid-area: action;
     position: sticky;
     top: 102px;
+    max-height: calc(100dvh - 102px);
+    margin: 0 -28px;
+    padding: 0 28px 28px;
+    overflow-y: auto;
+    scrollbar-width: none;
   }
 
   .area-portfolio {
@@ -2037,6 +2126,20 @@ h2 {
     left: auto;
     width: 420px;
     margin: 0;
+  }
+}
+
+@media (min-width: 960px) {
+  html {
+    /* Opening a sheet hides the scrollbar. Its space is kept, so the page does not jump. */
+    scrollbar-gutter: stable;
+  }
+}
+
+/* With the keyboard up in some wallet browsers little of the page is left, so the tab bar makes way. */
+@media (max-width: 959px) and (max-height: 480px) {
+  .app:has(.amount:focus) .tabbar {
+    display: none;
   }
 }
 

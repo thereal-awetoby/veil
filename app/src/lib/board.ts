@@ -1,6 +1,6 @@
 import type { Call } from 'starknet';
 import { BOARD_ADDRESS } from '../config';
-import { provider, toAddress } from './chain';
+import { read, toAddress } from './chain';
 
 /** A PT offer on the board. Price is STRK per PT, 18 decimals. */
 export type Offer = { id: number; maker: string; ptLeft: bigint; price: bigint };
@@ -16,14 +16,10 @@ export const boardEnabled = () => BOARD_ADDRESS !== '';
 /** Open offers, cheapest first: the best fixed rate is at the top. */
 export async function loadOffers(board = BOARD_ADDRESS): Promise<Offer[]> {
   if (!board) return [];
-  const count = Number(BigInt((await provider.callContract({ contractAddress: board, entrypoint: 'offer_count', calldata: [] }))[0]));
+  const count = Number(BigInt((await read(board, 'offer_count'))[0]));
   const offers: Offer[] = [];
   for (let start = 0; start < count; start += PAGE) {
-    const r = await provider.callContract({
-      contractAddress: board,
-      entrypoint: 'offers',
-      calldata: [`0x${start.toString(16)}`, `0x${Math.min(count, start + PAGE).toString(16)}`],
-    });
+    const r = await read(board, 'offers', [`0x${start.toString(16)}`, `0x${Math.min(count, start + PAGE).toString(16)}`]);
     // [length, then maker, pt_left (2 words), price (2 words) per offer]
     const length = Number(BigInt(r[0]));
     for (let i = 0; i < length; i++) {
@@ -38,6 +34,10 @@ export async function loadOffers(board = BOARD_ADDRESS): Promise<Offer[]> {
 export function fillCost(offer: Offer, pt: bigint): bigint {
   return (pt * offer.price + ONE - 1n) / ONE;
 }
+
+/** Leaves out crumbs left over from filled offers, unless they are the holder's own to cancel. */
+export const worthShowing = (offer: Offer, holder: string | null) =>
+  offer.maker === holder || fillCost(offer, offer.ptLeft) >= ONE / 100n;
 
 /** Fixed rate a buyer gets at `price`, holding to `expiry`. */
 export function priceToApy(price: bigint, expiry: number, now: number): number {

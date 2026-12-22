@@ -4,15 +4,18 @@ import {
   Fact,
   Joint,
   KeepChoice,
-  MaxButton,
+  NumberField,
   Primary,
   QuoteBox,
   StaticToken,
+  earnsNothing,
+  heldSide,
   useSpend,
   type ActionProps,
 } from './Actions';
-import { BOARD_ADDRESS, EXPLORER_URL, FAUCET_URL, NETWORK_NAME, SIMULATED_APY, SLIPPAGE_BPS } from './config';
+import { BOARD_ADDRESS, EXPLORER_URL, FAUCET_URL, NETWORK_NAME, RATE_SOURCE, SIMULATED_APY, SLIPPAGE_BPS } from './config';
 import {
+  fairSy,
   impliedApy,
   less,
   lnRateToApy,
@@ -27,11 +30,11 @@ import {
   ZERO_ADDRESS,
   acceptOwnershipCalls,
   addLiquidityCalls,
+  loadHistory,
   loadMarketState,
   loadOwners,
   loadPoolActivity,
   loadPoolState,
-  loadRateHistory,
   loadTreasuryInterest,
   rateGrowth,
   redeemTreasuryInterestCalls,
@@ -43,11 +46,13 @@ import {
   setSupplyCapCalls,
   toAddress,
   transferOwnershipCalls,
+  type History,
   type Owners,
   type PoolActivity,
   type RatePoint,
 } from './lib/chain';
 import { boardEnabled } from './lib/board';
+import { holdTo } from './lib/errors';
 import { runInShadow } from './lib/private';
 import { Offers } from './Offers';
 import {
@@ -58,11 +63,11 @@ import {
   formatPercent,
   formatRate,
   formatRounded,
+  formatSmall,
   formatUnits,
   parseUnits,
   shortAddress,
   toFloat,
-  toInputText,
 } from './lib/units';
 import { IconOut, Sheet, TokenMark } from './ui';
 
@@ -73,7 +78,10 @@ const RANGES = [
   { days: 180, label: '6M', name: '6 months' },
 ] as const;
 
-type Loaded = RatePoint[] | 'failed';
+type Loaded = History | 'failed';
+
+/** Milliseconds before a rate history that could not be read is tried again. */
+const RETRY_AFTER = 30_000;
 
 /** Days of trades and swap fees shown for the pool. */
 const FEE_DAYS = 7;
@@ -82,6 +90,13 @@ type Activity = PoolActivity | 'failed' | null;
 
 /** What the pool earns before swap fees, and the xSTRK yield it assumes. */
 type Supply = { earnings: LpEarnings; xstrkApy: number; assumed: boolean };
+
+/** The pool's xSTRK part earns last month's pace on this network, or an estimate until that loads. */
+function supplyOf({ pool, state, pace }: ActionProps): Supply | null {
+  if (!pool || state.expired) return null;
+  const xstrkApy = pace ?? SIMULATED_APY;
+  return { earnings: lpEarnings(pool, state.rate, Math.floor(Date.now() / 1000), xstrkApy), xstrkApy, assumed: pace === null };
+}
 
 export function Market(p: ActionProps) {
   const { market, state, pool } = p;
@@ -95,26 +110,28 @@ export function Market(p: ActionProps) {
   // The app reads the last month once for everyone; the other ranges are read here.
   const appMonth = p.month;
   useEffect(() => {
-    if (appMonth !== null) setCache((c) => (c[30] ? c : { ...c, 30: appMonth }));
+    if (appMonth !== null) setCache((c) => ({ ...c, 30: appMonth }));
   }, [appMonth]);
 
   useEffect(() => {
-    if (cache[days]) {
-      setShown(days);
-      return;
-    }
-    if (days === 30) return;
+    const known = cache[days];
+    if (known) setShown(days);
+    if (days === 30 || (known && known !== 'failed')) return;
     let live = true;
-    loadRateHistory(market.xstrk, days)
-      .then((points) => points.length >= 2 ? points : ('failed' as const))
-      .catch(() => 'failed' as const)
-      .then((loaded) => {
-        if (!live) return;
-        setCache((c) => ({ ...c, [days]: loaded }));
-        setShown(days);
-      });
+    const load = () =>
+      loadHistory(market.xstrk, days).then(
+        (loaded) => {
+          if (live) setCache((c) => ({ ...c, [days]: loaded }));
+        },
+        () => {
+          if (live) setCache((c) => ({ ...c, [days]: 'failed' }));
+        },
+      );
+    // A range that could not be read is tried again while it is on screen.
+    const timer = window.setTimeout(() => void load(), known === 'failed' ? RETRY_AFTER : 0);
     return () => {
       live = false;
+      window.clearTimeout(timer);
     };
   }, [days, cache, market.xstrk]);
 
@@ -139,38 +156,34 @@ export function Market(p: ActionProps) {
   }, [market.pool, poolKey]);
 
   const loaded = shown === null ? undefined : cache[shown];
-  const points = Array.isArray(loaded) ? loaded : null;
+  const history = loaded && loaded !== 'failed' ? loaded : null;
+  const points = history?.points ?? null;
+  // On a testnet xSTRK stands still, so the chart is of the network where it earns.
+  const elsewhere = history ? history.elsewhere : loaded === 'failed' ? null : (RATE_SOURCE?.name ?? null);
+  const rate = elsewhere ? (points?.[points.length - 1].rate ?? null) : state.rate;
+  const still = elsewhere && p.pace === 0 ? ` On ${NETWORK_NAME} it earns nothing and stays at ${formatUnits(state.rate, 4)}.` : '';
   const range = RANGES.find((r) => r.days === shown) ?? RANGES[1];
   const change = points ? rateGrowth(points) : null;
   // Young vaults or pruned nodes can return less history than asked for.
   const span = points && points.length > 1 ? points[points.length - 1].time - points[0].time : 0;
   const period = points && span < range.days * 86400 * 0.9 ? `since ${shortDate(points[0].time)}` : `over ${range.name}`;
 
-  // The pool's SY part earns xSTRK yield: last month's pace, or the research's 6.5% until it loads.
-  const monthPace = p.pace;
-  const supply: Supply | null =
-    pool && !state.expired
-      ? {
-          earnings: lpEarnings(pool, state.rate, Math.floor(Date.now() / 1000), monthPace ?? SIMULATED_APY),
-          xstrkApy: monthPace ?? SIMULATED_APY,
-          assumed: monthPace === null,
-        }
-      : null;
+  const supply = supplyOf(p);
 
   return (
     <>
       {pool && !state.expired && <RateCompare {...p} pool={pool} />}
       <section className="market" aria-label="Market">
         <div className="market-head">
-          <h2 className="list-title">xSTRK rate</h2>
+          <h2 className="list-title">xSTRK rate{elsewhere && ` on ${elsewhere}`}</h2>
           <div className="hero-figure">
-            {formatUnits(state.rate, 4)} <span className="unit">STRK per xSTRK</span>
+            {rate === null ? '–' : formatUnits(rate, 4)} <span className="unit">STRK per xSTRK</span>
           </div>
           <p className="faint">
             {change
               ? change.total === 0 && FAUCET_URL
                 ? `Unchanged ${period}. On ${NETWORK_NAME}, xSTRK is not earning staking rewards.`
-                : `${change.total >= 0 ? 'Up' : 'Down'} ${formatRate(Math.abs(change.total))} ${period}, ${formatRate(change.yearly)} a year at that pace.`
+                : `${change.total >= 0 ? 'Up' : 'Down'} ${formatRate(Math.abs(change.total))} ${period}, ${formatRate(change.yearly)} a year at that pace.${still}`
               : loaded === 'failed'
                 ? 'Rate history is not available from this network node right now.'
                 : 'Reading the rate history…'}
@@ -203,10 +216,11 @@ export function Market(p: ActionProps) {
           (asTable ? (
             <RateTable points={points} />
           ) : (
-            <RateChart points={points} high={state.rate < state.index ? state.index : null} stale={shown !== days} />
+            <RateChart points={points} high={!elsewhere && state.rate < state.index ? state.index : null} stale={shown !== days} />
           ))}
 
         <dl className="facts wide">
+          {elsewhere && <Fact term={`xSTRK rate on ${NETWORK_NAME}`}>{formatUnits(state.rate, 4)} STRK</Fact>}
           <Fact term="Maturity">
             {formatDate(market.expiry)}
             {state.expired ? ', matured' : `, ${daysUntil(market.expiry)} days left`}
@@ -216,13 +230,13 @@ export function Market(p: ActionProps) {
               <Fact term="Fixed rate">{formatRate(impliedApy(pool))} a year</Fact>
               <Fact term="PT price">{state.expired ? '1 STRK' : `${ptPrice(pool, Math.floor(Date.now() / 1000)).toFixed(4)} STRK`}</Fact>
               <Fact term="In the pool">
-                {formatUnits(pool.totalPt, 0)} PT, {formatUnits((pool.totalSy * state.rate) / ONE, 0)} STRK in SY
+                {poolAmount(pool.totalPt)} PT, {poolAmount((pool.totalSy * state.rate) / ONE)} STRK in SY
               </Fact>
               {supply && <Fact term="Liquidity earns">About {formatRate(supply.earnings.total)} a year + fees</Fact>}
               <Fact term={`Swap fees, ${FEE_DAYS} days`}>{feeText(activity, state.rate)}</Fact>
               {p.user && (
                 <Fact term="Your liquidity">
-                  {pool.totalLp > 0n ? formatPercent(((p.held?.lp ?? 0n) * ONE) / pool.totalLp) : '0%'} of the pool
+                  {p.held ? `${formatPercent((p.held.lp * ONE) / pool.totalLp)} of the pool` : 'Reading…'}
                 </Fact>
               )}
             </>
@@ -261,7 +275,7 @@ export function Market(p: ActionProps) {
         )}
         {pool && sheet === 'add' && (
           <Sheet title="Add liquidity" onClose={() => setSheet(null)}>
-            <AddLiquidity {...p} pool={pool} supply={supply} activity={activity} done={() => setSheet(null)} />
+            <AddLiquidity {...p} pool={pool} activity={activity} done={() => setSheet(null)} />
           </Sheet>
         )}
         {pool && sheet === 'remove' && (
@@ -277,22 +291,29 @@ export function Market(p: ActionProps) {
   );
 }
 
+/** A pool holding: whole tokens once there are plenty, to the hundredth while there are few. */
+const poolAmount = (value: bigint) => (value >= 1000n * ONE ? formatUnits(value + ONE / 2n, 0) : formatRounded(value, 2));
+
 /**
  * The pool's fixed rate beside what xSTRK earned over the last month: two bars on one scale that
  * starts at zero, each labelled with its value.
  */
 function RateCompare(p: ActionProps & { pool: PoolState }) {
-  const { pool, pace, market, month } = p;
+  const { pool, floating: pace, market, month, elsewhere } = p;
+  const on = elsewhere ? ` on ${elsewhere}` : '';
   const fixed = impliedApy(pool);
   const scale = Math.max(fixed, pace ?? 0, 0.01);
   const width = (v: number) => `${(Math.max(0, v) / scale) * 100}%`;
   const due = formatDate(market.expiry);
   let read: string;
   if (pace === null) read = month === 'failed' ? 'The xSTRK yield is not available from this network node right now.' : 'Reading the xSTRK yield…';
-  else if (pace <= 0) read = 'xSTRK earned nothing over the last month. PT still pays its fixed rate.';
+  else if (pace <= 0) read = `xSTRK earned nothing${on} over the last month. PT still pays its fixed rate.`;
   else {
-    const gap = fixed - pace;
-    read = `The fixed rate is ${formatRate(Math.abs(gap))} a year ${gap >= 0 ? 'above' : 'below'} what xSTRK earned over the last month.`;
+    // From the rounded figures above it, so the three agree.
+    const gap = (Math.round(fixed * 10000) - Math.round(pace * 10000)) / 10000;
+    const against = `what xSTRK earned${on} over the last month.`;
+    read = gap === 0 ? `The fixed rate matches ${against}` : `The fixed rate is ${formatRate(Math.abs(gap))} a year ${gap > 0 ? 'above' : 'below'} ${against}`;
+    if (earnsNothing(p)) read += ` On ${NETWORK_NAME} it earns nothing.`;
   }
   return (
     <section className="list compare" aria-label="Fixed or floating">
@@ -307,9 +328,9 @@ function RateCompare(p: ActionProps & { pool: PoolState }) {
             <div className="bar-fill fixed" style={{ width: width(fixed) }} />
           </div>
         </div>
-        <div className="bar-row" title={pace === null ? 'xSTRK yield over the last month: not loaded' : `xSTRK yield over the last month: ${formatRate(pace)} a year`}>
+        <div className="bar-row" title={pace === null ? 'xSTRK yield over the last month: not loaded' : `xSTRK yield${on} over the last month: ${formatRate(pace)} a year`}>
           <div className="bar-label">
-            <span>xSTRK yield, last month</span>
+            <span>xSTRK yield{on}, last month</span>
             <span className="num">{pace === null ? '–' : formatRate(pace)}</span>
           </div>
           <div className="bar-track">
@@ -765,14 +786,7 @@ function CapForm(p: ActionProps & { done: () => void; lowerOnly?: boolean }) {
           </span>
         </span>
         <span className="box-entry">
-          <input
-            className="amount"
-            inputMode="decimal"
-            autoComplete="off"
-            placeholder="0"
-            value={text}
-            onChange={(e: ChangeEvent<HTMLInputElement>) => setText(e.target.value)}
-          />
+          <NumberField label="New cap" text={text} setText={setText} />
           <span className="token-static">xSTRK</span>
         </span>
       </label>
@@ -780,7 +794,7 @@ function CapForm(p: ActionProps & { done: () => void; lowerOnly?: boolean }) {
       {cap !== null && cap <= state.supply && (
         <p className="hint">At or below what is deposited, this stops new deposits. Withdrawals keep working.</p>
       )}
-      <Primary p={p} label="Set cap" disabled={!ready} onClick={() => void submit()} />
+      <Primary p={p} label="Set cap" typed={text} disabled={!ready} onClick={() => void submit()} />
       <p className="fine">The cap counts SY, which is 1 xSTRK each. Start low and raise it as the contracts prove out.</p>
     </>
   );
@@ -811,31 +825,23 @@ function FeeForm(p: ActionProps & { done: () => void }) {
           <span className="faint">Now {formatPercent(state.feeRate)}</span>
         </span>
         <span className="box-entry">
-          <input
-            className="amount"
-            inputMode="decimal"
-            autoComplete="off"
-            placeholder="0"
-            value={text}
-            onChange={(e: ChangeEvent<HTMLInputElement>) => setText(e.target.value)}
-          />
+          <NumberField label="New fee" text={text} setText={setText} />
           <span className="token-static">%</span>
         </span>
       </label>
       {problem && <p className="problem">{problem}</p>}
-      <Primary p={p} label="Set fee" disabled={!ready} onClick={() => void submit()} />
+      <Primary p={p} label="Set fee" typed={text} disabled={!ready} onClick={() => void submit()} />
       <p className="fine">The share of YT's xSTRK yield the treasury takes when holders claim. It applies to every claim after the change, including yield earned before it.</p>
     </>
   );
 }
 
-function AddLiquidity(
-  p: ActionProps & { pool: PoolState; supply: Supply | null; activity: Activity; done: () => void },
-) {
-  const { market, state, pool, supply, activity } = p;
+export function AddLiquidity(p: ActionProps & { pool: PoolState; activity: Activity; done: () => void }) {
+  const { market, state, pool, activity } = p;
+  const supply = supplyOf(p);
   const spend = useSpend(p);
   const quote = useMemo(() => quoteAddLiquidity(pool, state.index, spend.sy), [pool, state.index, spend.sy]);
-  const problem = pool.paused ? 'The pool is paused for now.' : spend.over ? `More than your ${spend.source.where.toLowerCase()} holds.` : null;
+  const problem = pool.paused ? 'The pool is paused for now.' : spend.problem;
   const ready = p.canSign && !!p.holder && spend.amount !== null && spend.amount > 0n && problem === null && quote.lp > 0n;
 
   async function submit() {
@@ -845,8 +851,9 @@ function AddLiquidity(
     const poolAddress = market.pool;
     const ok = await p.run('Add liquidity', async () => {
       const [fresh, freshState, sy] = await Promise.all([loadPoolState(poolAddress), loadMarketState(market), spend.exactSy()]);
-      const minLp = less(quoteAddLiquidity(fresh, freshState.index, sy).lp, SLIPPAGE_BPS.sell);
-      return spend.wrap(holder, addLiquidityCalls(market, holder, spend.source.token, amount, minLp));
+      const { lp } = quoteAddLiquidity(fresh, freshState.index, sy);
+      holdTo(lp, quote.lp, SLIPPAGE_BPS.sell);
+      return spend.wrap(holder, addLiquidityCalls(market, holder, spend.source.token, amount, less(lp, SLIPPAGE_BPS.sell)));
     });
     if (ok) p.done();
   }
@@ -862,7 +869,8 @@ function AddLiquidity(
         </dl>
       )}
       {problem && <p className="problem">{problem}</p>}
-      <Primary p={p} label="Add liquidity" disabled={!ready} onClick={() => void submit()} />
+      <Primary p={p} label="Add liquidity" typed={spend.text} disabled={!ready} onClick={() => void submit()} />
+      {spend.feeNote}
       <p className="fine">
         Part of your deposit becomes PT to match the pool. You keep the YT, which earns xSTRK yield on its own.
         {supply && ` ${breakdown(supply, activity, state.rate)}`}
@@ -873,14 +881,16 @@ function AddLiquidity(
 }
 
 export function RemoveLiquidity(p: ActionProps & { pool: PoolState; done: () => void }) {
-  const { market, pool, mode } = p;
+  const { market, state, pool, mode } = p;
   const [text, setText] = useState('');
   const [keep, setKeep] = useState(false);
   const amount = parseUnits(text);
-  const lp = p.held?.lp ?? 0n;
+  const lp = p.held?.lp;
   const out = quoteRemoveLiquidity(pool, amount ?? 0n);
-  const over = amount !== null && amount > lp;
-  const ready = p.canSign && !!p.holder && amount !== null && amount > 0n && !over;
+  const over = lp !== undefined && amount !== null && amount > lp;
+  const ready = p.canSign && !!p.holder && lp !== undefined && amount !== null && amount > 0n && !over;
+  // Trades move the split between xSTRK and PT, so the two are weighed together.
+  const value = (o: { sy: bigint; pt: bigint }, s: PoolState) => o.sy + fairSy(s, state.index, Math.floor(Date.now() / 1000), o.pt, 0n);
 
   async function submit() {
     const holder = p.holder;
@@ -888,7 +898,9 @@ export function RemoveLiquidity(p: ActionProps & { pool: PoolState; done: () => 
     if (!holder || !user || amount === null || !market.pool) return;
     const poolAddress = market.pool;
     const ok = await p.run('Withdraw liquidity', async () => {
-      const fresh = quoteRemoveLiquidity(await loadPoolState(poolAddress), amount);
+      const poolNow = await loadPoolState(poolAddress);
+      const fresh = quoteRemoveLiquidity(poolNow, amount);
+      holdTo(value(fresh, poolNow), value(out, pool), SLIPPAGE_BPS.sell);
       const calls = removeLiquidityCalls(market, holder, amount, less(fresh.sy, SLIPPAGE_BPS.sell), less(fresh.pt, SLIPPAGE_BPS.sell));
       return mode === 'private' ? { kind: 'private', actions: runInShadow(market, user, calls, keep) } : { kind: 'public', calls };
     });
@@ -901,14 +913,14 @@ export function RemoveLiquidity(p: ActionProps & { pool: PoolState; done: () => 
         label="You withdraw"
         text={text}
         setText={setText}
-        side={[`Held ${formatUnits(lp, 2)}`, <MaxButton key="max" onClick={() => setText(toInputText(lp))} />]}
+        side={heldSide(p, 'Held', lp, setText)}
         token={<StaticToken kind="lp" label="LP" />}
       />
       <Joint />
       <QuoteBox label="You get" amount={out.sy} unit="xSTRK" note={`and ${formatRounded(out.pt, 2)} PT`} />
       {mode === 'private' && <KeepChoice keep={keep} setKeep={setKeep} />}
       {over && <p className="problem">More LP than you hold.</p>}
-      <Primary p={p} label="Withdraw liquidity" disabled={!ready} onClick={() => void submit()} />
+      <Primary p={p} label="Withdraw liquidity" typed={text} disabled={!ready} onClick={() => void submit()} />
     </>
   );
 }
@@ -926,7 +938,7 @@ function feeText(activity: Activity, rate: bigint): string {
   if (activity === null) return 'Reading…';
   if (activity === 'failed') return 'Not available right now';
   if (activity.trades === 0) return 'No trades yet';
-  const strk = formatRounded((activity.lpFeesSy * rate) / ONE, 2);
+  const strk = formatSmall((activity.lpFeesSy * rate) / ONE);
   return `${strk} STRK, ${activity.trades} ${activity.trades === 1 ? 'trade' : 'trades'}`;
 }
 
@@ -976,7 +988,7 @@ function breakdown({ earnings, xstrkApy, assumed }: Supply, activity: Activity, 
   const pace = assumed ? `assumed ${formatRate(xstrkApy)} a year` : `last month's pace, ${formatRate(xstrkApy)} a year`;
   const feeNote =
     activity !== null && activity !== 'failed' && activity.trades > 0
-      ? ` Swap fees come on top: ${formatRounded((activity.lpFeesSy * rate) / ONE, 2)} STRK to suppliers in the last ${FEE_DAYS} days.`
+      ? ` Swap fees come on top: ${formatSmall((activity.lpFeesSy * rate) / ONE)} STRK to suppliers in the last ${FEE_DAYS} days.`
       : ' Swap fees come on top.';
   return (
     `The estimate is ${formatRate(earnings.fromYield)} from xSTRK yield on the ${sy}% of the pool in xSTRK (${pace}) ` +

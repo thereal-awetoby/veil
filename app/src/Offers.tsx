@@ -1,9 +1,23 @@
-import { useMemo, useState, type ChangeEvent } from 'react';
-import { AmountBox, Fact, Joint, MaxButton, Primary, QuoteBox, StaticToken, type ActionProps, type Tx } from './Actions';
+import { useMemo, useState } from 'react';
+import {
+  AmountBox,
+  Fact,
+  FeeNote,
+  Joint,
+  MaxButton,
+  NumberField,
+  Primary,
+  QuoteBox,
+  StaticToken,
+  heldSide,
+  type ActionProps,
+  type Tx,
+} from './Actions';
 import { FEE_RESERVE, SLIPPAGE_BPS } from './config';
 import { impliedApy, less, lockedApy, ptForSy, quoteBuyPt, quoteSellPt, type PoolState } from './lib/amm';
-import { apyToPrice, cancelCalls, fillCalls, fillCost, listCalls, priceToApy, type Offer } from './lib/board';
+import { apyToPrice, cancelCalls, fillCalls, fillCost, listCalls, loadOffers, priceToApy, type Offer } from './lib/board';
 import { toAddress } from './lib/chain';
+import { Stop } from './lib/errors';
 import { spendInShadow } from './lib/private';
 import { ONE, formatDate, formatRate, formatRounded, formatUnits, parseUnits, toInputText } from './lib/units';
 import { Sheet, TokenMark } from './ui';
@@ -22,14 +36,15 @@ export function poolSmallRate(pool: PoolState | null, rate: bigint, index: bigin
 }
 
 /** Fixed-price PT listed by holders: the way to a fixed rate when the pool is thin. */
-export function Offers(p: ActionProps & { offers: Offer[]; defaultApy: number }) {
+export function Offers(p: ActionProps & { defaultApy: number }) {
   const [taking, setTaking] = useState<Offer | null>(null);
   const [listing, setListing] = useState(false);
   const holder = p.holder ? toAddress(p.holder) : null;
   const at = now();
   const pool = poolSmallRate(p.pool, p.state.rate, p.state.index, p.market.expiry);
-  const mine = p.offers.filter((o) => holder !== null && o.maker === holder);
-  const others = p.offers.filter((o) => holder === null || o.maker !== holder);
+  const offers = p.offers ?? [];
+  const mine = offers.filter((o) => holder !== null && o.maker === holder);
+  const others = offers.filter((o) => holder === null || o.maker !== holder);
 
   function cancel(offer: Offer) {
     const shadow = p.holder;
@@ -85,10 +100,12 @@ export function Offers(p: ActionProps & { offers: Offer[]; defaultApy: number })
           List PT
         </button>
       </div>
-      {pool !== null && p.offers.length > 0 && (
+      {pool !== null && offers.length > 0 && (
         <p className="fine flush">The pool locks {formatRate(pool)} a year for small amounts. Offers above that beat it.</p>
       )}
-      {p.offers.length === 0 && <p className="fine">No offers yet. Anyone holding PT can list it at a fixed price.</p>}
+      {offers.length === 0 && (
+        <p className="fine">{p.offers ? 'No offers yet. Anyone holding PT can list it at a fixed price.' : 'Reading the offers…'}</p>
+      )}
       {others.map((o) => row(o, false))}
       {mine.length > 0 && (
         <>
@@ -99,7 +116,7 @@ export function Offers(p: ActionProps & { offers: Offer[]; defaultApy: number })
       )}
       {taking && (
         <Sheet title="Take offer" onClose={() => setTaking(null)}>
-          <TakeOffer {...p} offer={taking} done={() => setTaking(null)} />
+          <TakeOffer {...p} offer={offers.find((o) => o.id === taking.id) ?? taking} done={() => setTaking(null)} />
         </Sheet>
       )}
       {listing && (
@@ -154,6 +171,10 @@ export function TakeOffer(p: ActionProps & { offer: Offer; done: () => void; ini
     const holder = p.holder;
     if (!holder || pt === 0n) return;
     const ok = await p.run('Take offer', async () => {
+      // Someone may have taken it, or part of it, since the list was read.
+      const left = (await loadOffers()).find((o) => o.id === offer.id)?.ptLeft ?? 0n;
+      if (left === 0n) throw new Stop('This offer is gone. Someone took it, or it was cancelled.');
+      if (left < pt) throw new Stop(`This offer has ${formatUnits(left, 2)} PT left now. Enter a smaller amount.`);
       const calls = fillCalls(market.strk, offer, pt);
       if (mode === 'public') return { kind: 'public', calls };
       // Paid from the private balance; the shadow account receives the PT.
@@ -185,7 +206,11 @@ export function TakeOffer(p: ActionProps & { offer: Offer; done: () => void; ini
       </dl>
       {poolApy !== null && poolApy > apy && <p className="hint">The pool locks a better rate for this amount right now.</p>}
       {problem && <p className="problem">{problem}</p>}
-      <Primary p={p} label="Take offer" disabled={!ready} onClick={() => void submit()} />
+      <Primary p={p} label="Take offer" typed={text} disabled={!ready} onClick={() => void submit()} />
+      {problem === null && amount !== null && amount > full && (
+        <p className="hint">The whole offer costs {formatRounded(full, 2)} STRK, so that is all you pay.</p>
+      )}
+      {problem === null && mode === 'public' && spendable !== null && cost > spendable && <FeeNote />}
       <p className="fine">
         {mode === 'private' ? 'Paid from your private balance. Your shadow account holds the PT. ' : ''}
         The price is fixed, so there is no slippage. Rates are in STRK, not dollars.
@@ -199,9 +224,9 @@ function ListPt(p: ActionProps & { defaultApy: number; done: () => void }) {
   const [text, setText] = useState('');
   const [rateText, setRateText] = useState((p.defaultApy * 100).toFixed(2));
   const amount = parseUnits(text);
-  const pt = p.held?.pt ?? 0n;
+  const pt = p.held?.pt;
   const rate = Number(rateText) / 100;
-  const validRate = rateText.trim() !== '' && Number.isFinite(rate) && rate > 0 && rate < 10;
+  const validRate = Number.isFinite(rate) && rate > 0 && rate <= 10;
   const price = validRate ? apyToPrice(rate, market.expiry, now()) : 0n;
   const proceeds = amount === null ? 0n : (amount * price) / ONE;
   const poolRate = p.pool ? impliedApy(p.pool) : null;
@@ -215,9 +240,9 @@ function ListPt(p: ActionProps & { defaultApy: number; done: () => void }) {
   }, [p.pool, state.expired, state.index, amount]);
 
   let problem: string | null = null;
-  if (amount !== null && amount > pt) problem = 'More PT than you hold.';
-  else if (!validRate) problem = 'Enter a rate above 0%.';
-  const ready = p.canSign && !!p.holder && amount !== null && amount > 0n && price > 0n && problem === null;
+  if (pt !== undefined && amount !== null && amount > pt) problem = 'More PT than you hold.';
+  else if (!validRate) problem = 'Enter a rate above 0%, up to 1,000%.';
+  const ready = p.canSign && !!p.holder && pt !== undefined && amount !== null && amount > 0n && price > 0n && problem === null;
 
   async function submit() {
     const holder = p.holder;
@@ -237,7 +262,7 @@ function ListPt(p: ActionProps & { defaultApy: number; done: () => void }) {
         label="You list"
         text={text}
         setText={setText}
-        side={[`Held ${formatUnits(pt, 2)}`, <MaxButton key="max" onClick={() => setText(toInputText(pt))} />]}
+        side={heldSide(p, 'Held', pt, setText)}
         token={<StaticToken kind="pt" label="PT" />}
       />
       <label className="box rate-box">
@@ -246,14 +271,7 @@ function ListPt(p: ActionProps & { defaultApy: number; done: () => void }) {
           <span className="faint">{price > 0n ? `${formatUnits(price, 4)} STRK per PT` : ''}</span>
         </span>
         <span className="box-entry">
-          <input
-            className="amount"
-            aria-label="Rate the buyer locks"
-            inputMode="decimal"
-            autoComplete="off"
-            value={rateText}
-            onChange={(e: ChangeEvent<HTMLInputElement>) => setRateText(e.target.value)}
-          />
+          <NumberField label="Rate the buyer locks" text={rateText} setText={setRateText} />
           <span className="token-static">% a year</span>
         </span>
       </label>
@@ -286,7 +304,7 @@ function ListPt(p: ActionProps & { defaultApy: number; done: () => void }) {
         </dl>
       )}
       {problem && <p className="problem">{problem}</p>}
-      <Primary p={p} label="List PT" disabled={!ready} onClick={() => void submit()} />
+      <Primary p={p} label="List PT" typed={text} disabled={!ready} onClick={() => void submit()} />
       <p className="fine">
         A higher rate for the buyer means a lower price, so it sells sooner. You keep any YT you hold, and with it the
         yield.

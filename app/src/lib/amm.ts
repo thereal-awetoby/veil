@@ -163,8 +163,8 @@ export function smallLockApy(s: PoolState, index: bigint, rate: bigint, now: num
 }
 
 /**
- * The most STRK the pool still locks at half the rate of a very small lock or better, and that
- * rate. `marginBps` comes off the PT, as in the Lock form. Null when it cannot lock any.
+ * The most STRK the pool still locks at `share` of the rate of a very small lock or better, and
+ * that rate. `marginBps` comes off the PT, as in the Lock form. Null when it cannot lock any.
  */
 export function roomToLock(
   s: PoolState,
@@ -172,8 +172,9 @@ export function roomToLock(
   rate: bigint,
   now: number,
   marginBps: bigint,
+  share = 0.5,
 ): { strk: bigint; apy: number } | null {
-  const apy = smallLockApy(s, index, rate, now) / 2;
+  const apy = smallLockApy(s, index, rate, now) * share;
   if (!(apy > 0)) return null;
   const cost = (pt: bigint) => (quoteBuyPt(s, index, now, pt) * rate) / ONE;
   const pt = largest((x) => lockedApy(cost(x), less(x, marginBps), s.expiry, now) >= apy, s.totalPt);
@@ -193,6 +194,33 @@ export function ytForSy(s: PoolState, index: bigint, now: number, sy: bigint): b
 /** SY received for selling `yt` YT through the router. */
 export function quoteSellYt(s: PoolState, index: bigint, now: number, yt: bigint): bigint {
   return (yt * ONE) / index - quoteBuyPt(s, index, now, yt);
+}
+
+/** What `pt` PT and `yt` YT are worth in SY at the pool's current price, before fees and size. */
+export function fairSy(s: PoolState, index: bigint, now: number, pt: bigint, yt: bigint): bigint {
+  const t = BigInt(Math.max(1, s.expiry - now));
+  const price = ONE_36 / rateFromLn(s.lastLnImpliedRate, t);
+  return assetToSy(index, (pt * price + yt * (ONE - price)) / ONE);
+}
+
+/** Most PT the pool buys for 95% of its current price or better. */
+export function roomToSellPt(s: PoolState, index: bigint, now: number): bigint {
+  const fits = (pt: bigint) => quoteSellPt(s, index, now, pt) * 100n >= fairSy(s, index, now, pt, 0n) * 95n;
+  return largest(fits, s.totalPt + syToAsset(index, s.totalSy));
+}
+
+/** Most YT the pool buys for half its current price or better. YT costs little, so size moves it far more. */
+export function roomToSellYt(s: PoolState, index: bigint, now: number): bigint {
+  return largest((yt) => quoteSellYt(s, index, now, yt) * 2n >= fairSy(s, index, now, 0n, yt), s.totalPt);
+}
+
+/** Most SY the pool takes for YT at one and a half times its current price or less. */
+export function roomToBuyYt(s: PoolState, index: bigint, now: number): bigint {
+  const yt = largest(
+    (x) => ytCost(s, index, now, x) * 2n <= fairSy(s, index, now, 0n, x) * 3n,
+    s.totalPt * 4n + 1n,
+  );
+  return yt > 0n ? ytCost(s, index, now, yt) : 0n;
 }
 
 /** The pool's fixed rate as an APY fraction, e.g. 0.065. */

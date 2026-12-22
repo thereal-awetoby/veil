@@ -1,0 +1,15 @@
+{
+  "name": "Veil",
+  "short_name": "Veil",
+  "description": "Lock a fixed STRK rate on Endur's xSTRK.",
+  "start_url": ".",
+  "scope": ".",
+  "display": "standalone",
+  "background_color": "#03050b",
+  "theme_color": "#03050b",
+  "icons": [
+    { "src": "star-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "star-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "star-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

@@ -1,9 +1,36 @@
 import { RpcProvider, hash, type Call } from 'starknet';
-import { MARKET_ADDRESS, POOL_START_BLOCK, ROUTER_ADDRESS, RPC_URL, YT_ADDRESS } from '../config';
+import { MARKET_ADDRESS, POOL_START_BLOCK, RATE_SOURCE, ROUTER_ADDRESS, RPC_URL, YT_ADDRESS } from '../config';
 import type { PoolState } from './amm';
 import { ONE } from './units';
 
 export const provider = new RpcProvider({ nodeUrl: RPC_URL });
+
+/** The network xSTRK's yield is read from when it is not this one. */
+const rateProvider = RATE_SOURCE ? new RpcProvider({ nodeUrl: RATE_SOURCE.rpc }) : provider;
+
+/** A request that hangs counts as failed, so whatever waits on it can try again. */
+function inTime<T>(work: Promise<T>): Promise<T> {
+  let timer = 0;
+  const late = new Promise<never>((_, fail) => {
+    timer = window.setTimeout(() => fail(new Error('timeout')), 10_000);
+  });
+  return Promise.race([work, late]).finally(() => window.clearTimeout(timer));
+}
+
+/** Starknet's own error codes are positive: the node answered, and asking again would change nothing. */
+const answered = (e: unknown) => !(e instanceof DOMException) && Number((e as { code?: unknown } | null)?.code) > 0;
+
+/** Public nodes drop a request now and then, so each read gets three tries. */
+async function steady<T>(ask: () => Promise<T>): Promise<T> {
+  for (let wait = 500; ; wait *= 3) {
+    try {
+      return await inTime(ask());
+    } catch (e) {
+      if (answered(e) || wait > 1500) throw e;
+      await new Promise((done) => setTimeout(done, wait));
+    }
+  }
+}
 
 const MASK_128 = (1n << 128n) - 1n;
 
@@ -36,8 +63,15 @@ export function parseAddress(text: string): string | null {
   return toAddress(v);
 }
 
-function read(contractAddress: string, entrypoint: string, calldata: string[] = []): Promise<string[]> {
-  return provider.callContract({ contractAddress, entrypoint, calldata });
+/** Reads a contract. `from` and `block` are for the rate history; everything else reads this network now. */
+export function read(
+  contractAddress: string,
+  entrypoint: string,
+  calldata: string[] = [],
+  from = provider,
+  block?: number,
+): Promise<string[]> {
+  return steady(() => from.callContract({ contractAddress, entrypoint, calldata }, block));
 }
 
 export type Market = {
@@ -364,12 +398,17 @@ type ReceiptLike = {
   value?: { execution_status?: string; revert_reason?: string };
 };
 
-/** The transaction was included but reverted. */
+/** The transaction changed nothing: it reverted, or the network dropped it. */
 export class Reverted extends Error {}
 
-/** Waits for a transaction and throws `Reverted` if it reverted. Other errors mean it is still unknown. */
+/** How starknet.js puts it when a transaction it had seen is gone again. */
+const DROPPED = /evicted from the mempool|Consensus failed|fails block building|REJECTED/;
+
+/** Waits for a transaction and throws `Reverted` if it failed. Other errors mean it is still unknown. */
 export async function waitForTx(hash: string): Promise<void> {
-  const receipt = (await provider.waitForTransaction(hash, { retryInterval: 3000 })) as unknown as ReceiptLike;
+  const receipt = (await provider.waitForTransaction(hash, { retryInterval: 3000 }).catch((e: unknown) => {
+    throw DROPPED.test(String(e)) ? new Reverted('The network dropped it before it ran. Try again.') : e;
+  })) as unknown as ReceiptLike;
   const status = receipt.value?.execution_status ?? receipt.execution_status;
   if (status === 'REVERTED') {
     throw new Reverted(receipt.value?.revert_reason ?? receipt.revert_reason ?? 'Transaction reverted');
@@ -383,15 +422,14 @@ export type RatePoint = {
   rate: bigint;
 };
 
-async function blockTime(block: number): Promise<number> {
-  const header = (await provider.getBlock(block)) as unknown as { timestamp: number };
+async function blockTime(block: number, from = provider): Promise<number> {
+  const header = (await steady(() => from.getBlock(block))) as unknown as { timestamp: number };
   return Number(header.timestamp);
 }
 
-async function rateAt(xstrk: string, block: number): Promise<bigint | null> {
+async function rateAt(xstrk: string, block: number, from: RpcProvider): Promise<bigint | null> {
   try {
-    const call = { contractAddress: xstrk, entrypoint: 'convert_to_assets', calldata: u256(ONE) };
-    return readU256(await provider.callContract(call, block));
+    return readU256(await read(xstrk, 'convert_to_assets', u256(ONE), from, block));
   } catch {
     // Older blocks can be missing on pruned nodes, or predate the vault.
     return null;
@@ -399,21 +437,25 @@ async function rateAt(xstrk: string, block: number): Promise<bigint | null> {
 }
 
 /** The latest block and its time. */
-async function head(): Promise<{ block: number; time: number }> {
-  const block = Number(await provider.getBlockNumber());
-  return { block, time: await blockTime(block) };
+async function head(from = provider): Promise<{ block: number; time: number }> {
+  const block = Number(await steady(() => from.getBlockNumber()));
+  return { block, time: await blockTime(block, from) };
 }
 
-/** A block close to `target` (Unix seconds): found from the recent block pace, then corrected once. */
-async function blockNear(latest: { block: number; time: number }, target: number): Promise<{ block: number; time: number }> {
+/** A block close to `target` (Unix seconds): found from the recent block pace, then corrected until it is within the hour. */
+async function blockNear(
+  latest: { block: number; time: number },
+  target: number,
+  from = provider,
+): Promise<{ block: number; time: number }> {
   const probe = Math.max(0, latest.block - 20_000);
-  const pace = Math.max(0.1, (latest.time - (await blockTime(probe))) / Math.max(1, latest.block - probe));
+  const pace = Math.max(0.1, (latest.time - (await blockTime(probe, from))) / Math.max(1, latest.block - probe));
   let block = Math.max(0, Math.round(latest.block - (latest.time - target) / pace));
-  let time = await blockTime(block);
-  if (block > 0 && Math.abs(time - target) > 3600) {
+  let time = await blockTime(block, from);
+  for (let i = 0; i < 4 && block > 0 && Math.abs(time - target) > 3600; i++) {
     const rangePace = Math.max(0.1, (latest.time - time) / Math.max(1, latest.block - block));
     block = Math.min(latest.block - 1, Math.max(0, Math.round(block - (time - target) / rangePace)));
-    time = await blockTime(block);
+    time = await blockTime(block, from);
   }
   return { block, time };
 }
@@ -430,11 +472,11 @@ export function rateGrowth(points: RatePoint[]): { total: number; yearly: number
 }
 
 /** The xSTRK rate over the last `days`, read at `points` evenly spaced blocks. */
-export async function loadRateHistory(xstrk: string, days: number, points = 24): Promise<RatePoint[]> {
-  const latest = await head();
+async function rateHistory(xstrk: string, days: number, points: number, from: RpcProvider): Promise<RatePoint[]> {
+  const latest = await head(from);
   const headBlock = latest.block;
   const headTime = latest.time;
-  const first = await blockNear(latest, headTime - days * 86400);
+  const first = await blockNear(latest, headTime - days * 86400, from);
   const start = first.block;
   const startTime = first.time;
 
@@ -442,13 +484,47 @@ export async function loadRateHistory(xstrk: string, days: number, points = 24):
   const blocks = Array.from({ length: points }, (_, i) => Math.round(start + (span * i) / (points - 1)));
   const rates: (bigint | null)[] = [];
   for (let i = 0; i < blocks.length; i += 6) {
-    rates.push(...(await Promise.all(blocks.slice(i, i + 6).map((b) => rateAt(xstrk, b)))));
+    rates.push(...(await Promise.all(blocks.slice(i, i + 6).map((b) => rateAt(xstrk, b, from)))));
   }
   return blocks.flatMap((block, i) => {
     const rate = rates[i];
     if (rate === null || rate === 0n) return [];
     return [{ time: Math.round(startTime + ((headTime - startTime) * (block - start)) / span), rate }];
   });
+}
+
+export type History = {
+  points: RatePoint[];
+  /** The network it was read from when that is not this one, for labels. */
+  elsewhere: string | null;
+};
+
+/** The xSTRK rate over the last `days`: from RATE_SOURCE when it is set and answers, else this network. */
+export async function loadHistory(xstrk: string, days: number): Promise<History> {
+  if (RATE_SOURCE) {
+    const points = await rateHistory(RATE_SOURCE.xstrk, days, 24, rateProvider).catch(() => []);
+    if (points.length >= 2) return { points, elsewhere: RATE_SOURCE.name };
+  }
+  const points = await rateHistory(xstrk, days, 24, provider);
+  if (points.length < 2) throw new Error('No rate history.');
+  return { points, elsewhere: null };
+}
+
+export type Month = History & {
+  /** The yield xSTRK had over the month, as a yearly rate. */
+  yearly: number | null;
+  /** The same on this network, which is what YT and liquidity here earn. */
+  here: number | null;
+};
+
+/** The last month of the xSTRK rate. */
+export async function loadMonth(xstrk: string): Promise<Month> {
+  const [history, own] = await Promise.all([
+    loadHistory(xstrk, 30),
+    RATE_SOURCE ? rateHistory(xstrk, 30, 2, provider).catch(() => []) : Promise.resolve(null),
+  ]);
+  const yearly = rateGrowth(history.points)?.yearly ?? null;
+  return { ...history, yearly, here: history.elsewhere && own ? (rateGrowth(own)?.yearly ?? null) : yearly };
 }
 
 export type PoolTrade = {
@@ -491,14 +567,17 @@ export async function loadPoolActivity(pool: string, days: number, keep = 5): Pr
   let token: string | undefined;
   // 20 pages of 500 events is far beyond this pool's volume; stop there rather than loop on.
   for (let page = 0; page < 20; page++) {
-    const chunk = await provider.getEvents({
-      address: pool,
-      from_block: { block_number: fromBlock },
-      to_block: 'latest',
-      keys: [[SWAP_EVENT, RATE_EVENT]],
-      chunk_size: 500,
-      continuation_token: token,
-    });
+    const next = token;
+    const chunk = await steady(() =>
+      provider.getEvents({
+        address: pool,
+        from_block: { block_number: fromBlock },
+        to_block: 'latest',
+        keys: [[SWAP_EVENT, RATE_EVENT]],
+        chunk_size: 500,
+        continuation_token: next,
+      }),
+    );
     for (const event of chunk.events) {
       if (BigInt(event.keys[0]) === BigInt(RATE_EVENT)) {
         rates.set(event.transaction_hash, readU256(event.data, 0));

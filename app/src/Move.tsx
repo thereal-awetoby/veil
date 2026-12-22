@@ -21,6 +21,7 @@ import {
   type Market,
   type MarketState,
 } from './lib/chain';
+import { Stop, holdTo } from './lib/errors';
 import { ONE, formatRounded, formatUnits } from './lib/units';
 import { Sheet } from './ui';
 
@@ -90,8 +91,9 @@ export function MoveNotice(p: ActionProps) {
   const { market, user, mode } = p;
   const [left, setLeft] = useState<Left | null>(null);
   const [open, setOpen] = useState(false);
-  // Goes up after a move, and to try again after a read that failed.
+  // Goes up to read again: when the sheet opens, after a move or a failed try, and after a failed read.
   const [reads, setReads] = useState(0);
+  const again = () => setReads((n) => n + 1);
 
   useEffect(() => {
     if (!user) return;
@@ -102,7 +104,7 @@ export function MoveNotice(p: ActionProps) {
         if (live) setLeft(found);
       },
       () => {
-        if (live) retry = window.setTimeout(() => setReads((n) => n + 1), 30_000);
+        if (live) retry = window.setTimeout(again, 30_000);
       },
     );
     return () => {
@@ -120,7 +122,14 @@ export function MoveNotice(p: ActionProps) {
           You still have about {formatRounded((plan.total * left.state.rate) / ONE, 0)} STRK in Veil's first{' '}
           {NETWORK_NAME} pool.
         </span>
-        <button type="button" className="pill accent" onClick={() => setOpen(true)}>
+        <button
+          type="button"
+          className="pill accent"
+          onClick={() => {
+            setOpen(true);
+            again();
+          }}
+        >
           Move it
         </button>
       </div>
@@ -130,9 +139,12 @@ export function MoveNotice(p: ActionProps) {
             {...p}
             left={left}
             plan={plan}
+            again={again}
             done={() => {
               setOpen(false);
-              setReads((n) => n + 1);
+              setLeft(null);
+              // Look once more when every node has caught up, in case something stayed behind.
+              window.setTimeout(again, 8000);
             }}
           />
         </Sheet>
@@ -141,7 +153,7 @@ export function MoveNotice(p: ActionProps) {
   );
 }
 
-function MoveForm(p: ActionProps & { left: Left; plan: Plan; done: () => void }) {
+function MoveForm(p: ActionProps & { left: Left; plan: Plan; again: () => void; done: () => void }) {
   const { market, state, pool, user, left, plan } = p;
   const { held, offers } = left;
   const { out, exit } = plan;
@@ -158,17 +170,20 @@ function MoveForm(p: ActionProps & { left: Left; plan: Plan; done: () => void })
     if (!user) return;
     const ok = await p.run(add ? 'Move to the new pool' : 'Withdraw from the first pool', async () => {
       const latest = await loadLeft(market, user);
-      if (!latest) throw new Error('Nothing is left in the first pool.');
+      if (!latest) throw new Stop('Nothing is left in the first pool.');
       const current = planMove(latest, now());
+      holdTo(current.total, plan.total, SLIPPAGE_BPS.sell);
       const calls = leaveCalls(latest, current, user);
       if (add && market.pool) {
         const [target, targetState] = await Promise.all([loadPoolState(market.pool), loadMarketState(market)]);
-        const minLp = less(quoteAddLiquidity(target, targetState.index, current.total).lp, SLIPPAGE_BPS.sell);
-        calls.push(...addLiquidityCalls(market, user, market.xstrk, current.total, minLp));
+        const { lp } = quoteAddLiquidity(target, targetState.index, current.total);
+        holdTo(lp, quote?.lp ?? 0n, SLIPPAGE_BPS.sell);
+        calls.push(...addLiquidityCalls(market, user, market.xstrk, current.total, less(lp, SLIPPAGE_BPS.sell)));
       }
       return { kind: 'public', calls };
     });
     if (ok) p.done();
+    else p.again();
   }
 
   return (
