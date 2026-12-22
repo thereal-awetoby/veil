@@ -1,5 +1,5 @@
 import { RpcProvider, hash, type Call } from 'starknet';
-import { MARKET_ADDRESS, POOL_START_BLOCK, RATE_SOURCE, ROUTER_ADDRESS, RPC_URL, YT_ADDRESS } from '../config';
+import { MARKETS, RATE_SOURCE, RPC_URL, type MarketConfig } from '../config';
 import type { PoolState } from './amm';
 import { ONE } from './units';
 
@@ -21,7 +21,7 @@ function inTime<T>(work: Promise<T>): Promise<T> {
 const answered = (e: unknown) => !(e instanceof DOMException) && Number((e as { code?: unknown } | null)?.code) > 0;
 
 /** Public nodes drop a request now and then, so each read gets three tries. */
-async function steady<T>(ask: () => Promise<T>): Promise<T> {
+export async function steady<T>(ask: () => Promise<T>): Promise<T> {
   for (let wait = 500; ; wait *= 3) {
     try {
       return await inTime(ask());
@@ -85,10 +85,13 @@ export type Market = {
   /** PT/SY pool and its router, once deployed. Null until then: Lock falls back to a split. */
   pool: string | null;
   router: string | null;
+  /** Offer board, or null without one. */
+  board: string | null;
+  /** The block its events are read from. */
+  since: number;
 };
 
-export async function loadMarket(): Promise<Market> {
-  const yt = YT_ADDRESS;
+async function loadMarket({ yt, pool, router, board, startBlock }: MarketConfig): Promise<Market> {
   const [sy, pt, expiry] = await Promise.all([read(yt, 'sy'), read(yt, 'pt'), read(yt, 'expiry')]);
   const syAddress = readAddress(sy);
   const [xstrk, strk] = await Promise.all([read(syAddress, 'yield_token'), read(syAddress, 'asset')]);
@@ -99,9 +102,39 @@ export async function loadMarket(): Promise<Market> {
     xstrk: readAddress(xstrk),
     strk: readAddress(strk),
     expiry: Number(BigInt(expiry[0])),
-    pool: MARKET_ADDRESS && ROUTER_ADDRESS ? MARKET_ADDRESS : null,
-    router: MARKET_ADDRESS && ROUTER_ADDRESS ? ROUTER_ADDRESS : null,
+    pool: pool && router ? pool : null,
+    router: pool && router ? router : null,
+    board: board || null,
+    since: startBlock,
   };
+}
+
+/** What the node answers for an address with no contract. */
+const NO_CONTRACT = 20;
+
+export async function isDeployed(address: string): Promise<boolean> {
+  try {
+    await steady(() => provider.getClassHashAt(address));
+    return true;
+  } catch (e) {
+    if (Number((e as { code?: unknown } | null)?.code) === NO_CONTRACT) return false;
+    throw e;
+  }
+}
+
+/**
+ * The markets in the settings that are on chain, apart from the ones already `known`. One that is
+ * still to be opened, or cannot be checked right now, is left out; any other must be readable.
+ */
+export async function findMarkets(known: Market[] = []): Promise<Market[]> {
+  const found = await Promise.all(
+    MARKETS.filter((c) => !known.some((m) => m.yt === c.yt)).map((c) =>
+      c.open
+        ? isDeployed(c.pool).then((there) => (there ? loadMarket(c) : null)).catch(() => null)
+        : loadMarket(c),
+    ),
+  );
+  return found.filter((m): m is Market => m !== null);
 }
 
 /** The pool's state, as Market.read_state returns it (seven u256 then the expiry), and whether it is paused. */
@@ -263,8 +296,8 @@ export type Balances = {
   lp: bigint;
 };
 
-/** The router's refunds can leave a few wei of a token behind. Less than a millionth counts as none. */
-const orNone = (amount: bigint) => (amount < ONE / 1_000_000n ? 0n : amount);
+/** The router's refunds can leave a few wei of a token behind. Less than a millionth, in or out, counts as none. */
+export const orNone = (amount: bigint) => (amount < ONE / 1_000_000n && amount > -ONE / 1_000_000n ? 0n : amount);
 
 export async function loadBalances(m: Market, user: string): Promise<Balances> {
   const balance = async (token: string) => orNone(readU256(await read(token, 'balance_of', [user])));
@@ -293,7 +326,7 @@ export async function previewStrkDeposit(m: Market, amount: bigint): Promise<big
 export const pyFromSy = (amountSy: bigint, index: bigint) => (amountSy * index) / ONE;
 export const syFromPy = (amountPy: bigint, index: bigint) => (amountPy * ONE) / index;
 
-function approve(token: string, spender: string, amount: bigint): Call {
+export function approve(token: string, spender: string, amount: bigint): Call {
   return { contractAddress: token, entrypoint: 'approve', calldata: [spender, ...u256(amount)] };
 }
 
@@ -422,7 +455,7 @@ export type RatePoint = {
   rate: bigint;
 };
 
-async function blockTime(block: number, from = provider): Promise<number> {
+export async function blockTime(block: number, from = provider): Promise<number> {
   const header = (await steady(() => from.getBlock(block))) as unknown as { timestamp: number };
   return Number(header.timestamp);
 }
@@ -556,11 +589,11 @@ const RATE_EVENT = hash.getSelectorFromName('ImpliedRateUpdated');
  * Swap data: receiver, then pt_in, pt_out, sy_in, sy_out, sy_fee, sy_to_reserve as u256.
  * ImpliedRateUpdated data: ln_implied_rate as u256, emitted in the same transaction as its swap.
  */
-export async function loadPoolActivity(pool: string, days: number, keep = 5): Promise<PoolActivity> {
+export async function loadPoolActivity(pool: string, since: number, days: number, keep = 5): Promise<PoolActivity> {
   const latest = await head();
   const from = await blockNear(latest, latest.time - days * 86400);
   // Nothing happened before the pool existed, so skip those blocks.
-  const fromBlock = Math.min(latest.block, Math.max(from.block, POOL_START_BLOCK));
+  const fromBlock = Math.min(latest.block, Math.max(from.block, since));
   const swaps: (PoolTrade & { block: number | null })[] = [];
   const rates = new Map<string, bigint>();
   let lpFeesSy = 0n;

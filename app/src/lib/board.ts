@@ -1,5 +1,4 @@
 import type { Call } from 'starknet';
-import { BOARD_ADDRESS } from '../config';
 import { read, toAddress } from './chain';
 
 /** A PT offer on the board. Price is STRK per PT, 18 decimals. */
@@ -11,11 +10,8 @@ const PAGE = 50;
 const u256 = (v: bigint) => [`0x${(v & ((1n << 128n) - 1n)).toString(16)}`, `0x${(v >> 128n).toString(16)}`];
 const word = (r: string[], i: number) => BigInt(r[i]) + (BigInt(r[i + 1]) << 128n);
 
-export const boardEnabled = () => BOARD_ADDRESS !== '';
-
 /** Open offers, cheapest first: the best fixed rate is at the top. */
-export async function loadOffers(board = BOARD_ADDRESS): Promise<Offer[]> {
-  if (!board) return [];
+export async function loadOffers(board: string): Promise<Offer[]> {
   const count = Number(BigInt((await read(board, 'offer_count'))[0]));
   const offers: Offer[] = [];
   for (let start = 0; start < count; start += PAGE) {
@@ -57,18 +53,18 @@ const approve = (token: string, spender: string, amount: bigint): Call => ({
   calldata: [spender, ...u256(amount)],
 });
 
-export function listCalls(pt: string, amount: bigint, price: bigint): Call[] {
-  return [approve(pt, BOARD_ADDRESS, amount), { contractAddress: BOARD_ADDRESS, entrypoint: 'list', calldata: [...u256(amount), ...u256(price)] }];
+export function listCalls(board: string, pt: string, amount: bigint, price: bigint): Call[] {
+  return [approve(pt, board, amount), { contractAddress: board, entrypoint: 'list', calldata: [...u256(amount), ...u256(price)] }];
 }
 
-export function fillCalls(strk: string, offer: Offer, pt: bigint): Call[] {
+export function fillCalls(board: string, strk: string, offer: Offer, pt: bigint): Call[] {
   const cost = fillCost(offer, pt);
   return [
-    approve(strk, BOARD_ADDRESS, cost),
-    { contractAddress: BOARD_ADDRESS, entrypoint: 'fill', calldata: [`0x${offer.id.toString(16)}`, ...u256(pt), ...u256(cost)] },
+    approve(strk, board, cost),
+    { contractAddress: board, entrypoint: 'fill', calldata: [`0x${offer.id.toString(16)}`, ...u256(pt), ...u256(cost)] },
   ];
 }
 
-export function cancelCalls(offer: Offer, board = BOARD_ADDRESS): Call[] {
+export function cancelCalls(board: string, offer: Offer): Call[] {
   return [{ contractAddress: board, entrypoint: 'cancel', calldata: [`0x${offer.id.toString(16)}`] }];
 }

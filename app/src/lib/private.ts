@@ -17,14 +17,25 @@ export type Shadow = {
   address: string;
 };
 
-/** True if the wallet speaks the Wallet API version with shadow accounts. */
-export async function supportsPrivate(wallet: Wallet): Promise<boolean> {
+/** The Wallet API versions the wallet says it speaks. Empty when it does not say. */
+export async function walletApi(wallet: Wallet): Promise<string[]> {
   try {
     const versions: string[] = await walletV6.supportedWalletApi(wallet);
-    return versions.includes(PRIVATE_WALLET_API);
+    return versions;
   } catch {
-    return false;
+    return [];
   }
+}
+
+/** True for the version that brought shadow accounts, or a later one. */
+export function offersPrivate(versions: string[]): boolean {
+  const parts = (v: string) => v.split('.').map(Number);
+  const least = parts(PRIVATE_WALLET_API);
+  return versions.some((v) => {
+    const has = parts(v);
+    for (let i = 0; i < least.length; i++) if ((has[i] ?? 0) !== least[i]) return (has[i] ?? 0) > least[i];
+    return true;
+  });
 }
 
 /** Asks the wallet for this app's shadow account. The wallet works it out without a transaction. */
@@ -95,6 +106,11 @@ export function runInShadow(m: Market, user: string, calls: Call[], keep: boolea
     { type: 'transfer', token: m.xstrk, amount: 'OPEN', recipient: user },
     inShadow(calls, { type: 'diff' }),
   ];
+}
+
+/** Wallet -> private balance. The deposit itself is public: anyone can see its amount and time. */
+export function shield(token: string, amount: bigint): STRK20_ACTION[] {
+  return [{ type: 'deposit', token, amount: hex(amount) }];
 }
 
 /** Moves all of `token` in the shadow account to the private balance. */

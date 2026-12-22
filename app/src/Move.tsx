@@ -1,27 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
-import type { Call } from 'starknet';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Fact, Joint, Primary, QuoteBox, type ActionProps } from './Actions';
 import { NETWORK_NAME, RETIRED, SLIPPAGE_BPS } from './config';
-import { exitPlan, type ExitPlan } from './Portfolio';
-import { less, quoteAddLiquidity, quoteRemoveLiquidity, type PoolState } from './lib/amm';
-import { cancelCalls, loadOffers, type Offer } from './lib/board';
-import {
-  addLiquidityCalls,
-  claimCalls,
-  loadBalances,
-  loadMarketState,
-  loadPoolState,
-  redeemCalls,
-  removeLiquidityCalls,
-  sellPtCalls,
-  sellYtCalls,
-  toAddress,
-  unwrapCalls,
-  type Balances,
-  type Market,
-  type MarketState,
-} from './lib/chain';
+import { less, quoteAddLiquidity } from './lib/amm';
+import { addLiquidityCalls, loadMarketState, loadPoolState, type Market } from './lib/chain';
 import { Stop, holdTo } from './lib/errors';
+import { leaveCalls, loadLeft, planLeave, type LeavePlan, type Left } from './lib/leave';
 import { ONE, formatRounded, formatUnits } from './lib/units';
 import { Sheet } from './ui';
 
@@ -30,78 +13,37 @@ const WORTH_MOVING = ONE / 100n;
 
 const now = () => Math.floor(Date.now() / 1000);
 
-/** What a wallet still holds in the retired deployment. */
-type Left = {
-  market: Market;
-  board: string;
-  held: Balances;
-  /** The wallet's own open PT offers there. */
-  offers: Offer[];
-  state: MarketState;
-  pool: PoolState;
+/** What `holder` still has in the retired deployment. xSTRK, STRK and the maturity are the same there. */
+const loadRetired = (current: Market, holder: string) =>
+  RETIRED ? loadLeft({ ...current, ...RETIRED }, holder) : Promise.resolve(null);
+
+export type Retired = {
+  /** Null when nothing is left there, and until it has been read. */
+  left: Left | null;
+  plan: LeavePlan | null;
+  /** What it would pay now, in STRK. Null until it has been read. */
+  worth: bigint | null;
+  /** Reads it again. */
+  again: () => void;
+  /** Counts it as empty until the next read. */
+  clear: () => void;
 };
 
-async function loadLeft(current: Market, user: string): Promise<Left | null> {
-  if (!RETIRED) return null;
-  const { board, ...contracts } = RETIRED;
-  // xSTRK, STRK and the maturity are the same in both.
-  const market: Market = { ...current, ...contracts };
-  const [held, offers] = await Promise.all([loadBalances(market, user), loadOffers(board)]);
-  const mine = offers.filter((o) => o.maker === toAddress(user));
-  if (mine.length === 0 && held.lp + held.pt + held.yt + held.sy + held.claimable === 0n) return null;
-  const [state, pool] = await Promise.all([loadMarketState(market), loadPoolState(contracts.pool)]);
-  return { market, board, held, offers: mine, state, pool };
-}
-
-type Plan = {
-  /** PT that comes back from cancelled offers. */
-  offered: bigint;
-  /** What the LP withdraws for. */
-  out: { sy: bigint; pt: bigint };
-  exit: ExitPlan;
-  /** xSTRK in the wallet at the end, counting only the least that a sale may pay. */
-  total: bigint;
-};
-
-/** Cancel offers, withdraw liquidity, redeem PT with YT, claim, unwrap. */
-function planMove({ held, offers, state, pool }: Left, at: number): Plan {
-  const offered = offers.reduce((sum, o) => sum + o.ptLeft, 0n);
-  const out = held.lp > 0n ? quoteRemoveLiquidity(pool, held.lp) : { sy: 0n, pt: 0n };
-  // PT or YT without its pair is sold only when none of the pool's liquidity is being withdrawn:
-  // the quote is for the pool as it is now.
-  const exit = exitPlan({ ...held, pt: held.pt + offered + out.pt }, state, held.lp > 0n ? null : pool, at);
-  const sold = less((exit.ptOut ?? 0n) + (exit.ytOut ?? 0n), SLIPPAGE_BPS.sell);
-  return { offered, out, exit, total: out.sy + exit.pairsOut + exit.claim + sold + held.sy };
-}
-
-/** Everything out of the retired deployment as xSTRK. Each step uses what the ones before it paid. */
-function leaveCalls({ market, board, held, offers }: Left, { out, exit }: Plan, user: string): Call[] {
-  const calls = offers.flatMap((o) => cancelCalls(o, board));
-  if (held.lp > 0n) calls.push(...removeLiquidityCalls(market, user, held.lp, out.sy, out.pt));
-  if (exit.pairs > 0n) calls.push(...redeemCalls(market, user, exit.pairs, exit.pairsOut));
-  if (exit.claim > 0n) calls.push(...claimCalls(market, user, exit.claim));
-  if (exit.ptOut !== null) calls.push(...sellPtCalls(market, user, exit.sellPt, less(exit.ptOut, SLIPPAGE_BPS.sell)));
-  if (exit.ytOut !== null) calls.push(...sellYtCalls(market, user, exit.sellYt, less(exit.ytOut, SLIPPAGE_BPS.sell)));
-  if (held.sy > 0n) calls.push(...unwrapCalls(market, user, held.sy));
-  return calls;
-}
-
-/** Shown to a wallet that still holds something in the retired deployment. */
-export function MoveNotice(p: ActionProps) {
-  const { market, user, mode } = p;
-  const [left, setLeft] = useState<Left | null>(null);
-  const [open, setOpen] = useState(false);
+/** What the acting address still has in the retired deployment. */
+export function useRetired(current: Market | null, holder: string | null): Retired {
+  // By address, so one account's never shows for another.
+  const [found, setFound] = useState<Record<string, Left | null>>({});
   // Goes up to read again: when the sheet opens, after a move or a failed try, and after a failed read.
   const [reads, setReads] = useState(0);
-  const again = () => setReads((n) => n + 1);
+  const again = useCallback(() => setReads((n) => n + 1), []);
 
   useEffect(() => {
-    if (!user) return;
+    if (!RETIRED || !current || !holder) return;
     let live = true;
     let retry = 0;
-    loadLeft(market, user).then(
-      (found) => {
-        if (live) setLeft(found);
+    loadRetired(current, holder).then(
+      (left) => {
+        if (live) setFound((all) => ({ ...all, [holder]: left }));
       },
       () => {
         if (live) retry = window.setTimeout(again, 30_000);
@@ -111,10 +53,25 @@ export function MoveNotice(p: ActionProps) {
       live = false;
       window.clearTimeout(retry);
     };
-  }, [market, user, reads]);
+  }, [current, holder, reads, again]);
 
-  const plan = useMemo(() => (left ? planMove(left, now()) : null), [left]);
-  if (mode !== 'public' || !left || !plan || plan.total < WORTH_MOVING) return null;
+  const left = (holder && found[holder]) || null;
+  const plan = useMemo(() => (left ? planLeave(left, now()) : null), [left]);
+  const read = !RETIRED || (holder !== null && found[holder] !== undefined);
+  return {
+    left,
+    plan,
+    worth: left && plan ? (plan.total * left.state.rate) / ONE : read ? 0n : null,
+    again,
+    clear: () => holder && setFound((all) => ({ ...all, [holder]: null })),
+  };
+}
+
+/** Shown to a wallet that still holds something in the retired deployment. */
+export function MoveNotice({ retired, ...p }: ActionProps & { retired: Retired }) {
+  const { left, plan, again } = retired;
+  const [open, setOpen] = useState(false);
+  if (p.mode !== 'public' || !left || !plan || plan.total < WORTH_MOVING) return null;
   return (
     <>
       <div className="banner note">
@@ -142,7 +99,7 @@ export function MoveNotice(p: ActionProps) {
             again={again}
             done={() => {
               setOpen(false);
-              setLeft(null);
+              retired.clear();
               // Look once more when every node has caught up, in case something stayed behind.
               window.setTimeout(again, 8000);
             }}
@@ -153,7 +110,7 @@ export function MoveNotice(p: ActionProps) {
   );
 }
 
-function MoveForm(p: ActionProps & { left: Left; plan: Plan; again: () => void; done: () => void }) {
+function MoveForm(p: ActionProps & { left: Left; plan: LeavePlan; again: () => void; done: () => void }) {
   const { market, state, pool, user, left, plan } = p;
   const { held, offers } = left;
   const { out, exit } = plan;
@@ -169,15 +126,15 @@ function MoveForm(p: ActionProps & { left: Left; plan: Plan; again: () => void; 
   async function submit(add: boolean) {
     if (!user) return;
     const ok = await p.run(add ? 'Move to the new pool' : 'Withdraw from the first pool', async () => {
-      const latest = await loadLeft(market, user);
+      const latest = await loadRetired(market, user);
       if (!latest) throw new Stop('Nothing is left in the first pool.');
-      const current = planMove(latest, now());
-      holdTo(current.total, plan.total, SLIPPAGE_BPS.sell);
+      const current = planLeave(latest, now());
+      holdTo(current.total, less(plan.total, SLIPPAGE_BPS.sell));
       const calls = leaveCalls(latest, current, user);
       if (add && market.pool) {
         const [target, targetState] = await Promise.all([loadPoolState(market.pool), loadMarketState(market)]);
         const { lp } = quoteAddLiquidity(target, targetState.index, current.total);
-        holdTo(lp, quote?.lp ?? 0n, SLIPPAGE_BPS.sell);
+        holdTo(lp, less(quote?.lp ?? 0n, SLIPPAGE_BPS.sell));
         calls.push(...addLiquidityCalls(market, user, market.xstrk, current.total, less(lp, SLIPPAGE_BPS.sell)));
       }
       return { kind: 'public', calls };

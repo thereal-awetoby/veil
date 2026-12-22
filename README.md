@@ -6,7 +6,7 @@ Testnet only. The contracts are not audited.
 
 ## On Sepolia
 
-The app runs at https://awetoby.asgaya.org/veil/. The market matures on 30 June 2027.
+The app runs at https://awetoby.asgaya.org/veil/. Its first market matures on 30 June 2027:
 
 | Contract | Address |
 |---|---|
@@ -17,7 +17,7 @@ The app runs at https://awetoby.asgaya.org/veil/. The market matures on 30 June 
 | Router | [`0x0709ef445c3b1cee483c29aeff0b11b27a63b8a9dc895aa653e9220a7b8cc9f2`](https://sepolia.voyager.online/contract/0x0709ef445c3b1cee483c29aeff0b11b27a63b8a9dc895aa653e9220a7b8cc9f2) |
 | OfferBoard | [`0x051ae29a4b24d5f6b370c2b1dc190a3ef14b3184329d3d9c984ba9b95ec8fc14`](https://sepolia.voyager.online/contract/0x051ae29a4b24d5f6b370c2b1dc190a3ef14b3184329d3d9c984ba9b95ec8fc14) |
 
-Deployed on 18 December 2026 over Endur's Sepolia xSTRK, with two-step ownership and the guardian role, and seeded with 50 STRK at a 6.3% fixed rate. The owner and treasury is `0x01c24c047ab832c9ede0585a0f410d85f575bcf63ca2b1c3dd0718c285bc80fe`, and no guardian is set yet.
+Deployed on 18 December 2026 over Endur's Sepolia xSTRK, with two-step ownership and the guardian role, and seeded with 50 STRK at a 6.3% fixed rate. The owner and treasury is `0x01c24c047ab832c9ede0585a0f410d85f575bcf63ca2b1c3dd0718c285bc80fe`, and no guardian is set yet. The owner can open more markets, each with its own maturity; see [Open another market](#open-another-market).
 
 The first deployment, from earlier on 18 December 2026, is retired. Its pool is `0x005fd95ac83714140a4b02fef923363dc5d3d2667c881d773021375e73c42da1`; a wallet that still holds something there gets a Move it notice in the app, which takes it out and adds it to the current pool in one transaction.
 
@@ -25,10 +25,11 @@ The first deployment, from earlier on 18 December 2026, is retired. Its pool is 
 
 - **SY** wraps xSTRK 1:1, or stakes STRK into xSTRK first. It redeems to xSTRK only, since Endur pays out STRK through a withdrawal queue.
 - **PT and YT.** One SY splits into PT and YT, one of each per STRK of value. At maturity each PT redeems for 1 STRK worth of xSTRK. Until then, YT collects the xSTRK staking yield, minus a fee on the yield. Before maturity, one PT plus one YT redeem together.
+- **Maturities.** Each maturity is a market with its own PT, YT and pool. Once one has ended, the Portfolio offers to take everything out of it, or to lock it again in one that is running, in one transaction.
 - **Pool.** PT trades against SY on Pendle V2's curve, which sets the fixed rate. Buying PT below 1 STRK locks that rate until maturity. Liquidity providers earn the xSTRK yield on the pool's SY, the fixed rate on its PT, and swap fees. Part of each fee goes to the treasury.
 - **Router.** Users pay in STRK or xSTRK and get PT, YT, LP or xSTRK back. SY never stays in their wallet. When buying, whatever the pool did not need comes back as xSTRK. Buying and selling YT are flash swaps through the pool.
 - **Offer board.** PT holders list PT at a fixed STRK price and buyers take it, in part or in full. This gives a fixed rate when the pool is thin.
-- **Private mode.** A STRK20 shadow account does the same calls, funded from your private balance in the privacy pool. It holds the positions, and exits go back to your private balance. Nothing on-chain links the shadow account to your wallet, but its balances, calls, amounts and timing are public. It needs a wallet with Starknet Wallet API 0.10.4, such as Ready or Xverse.
+- **Private mode.** A STRK20 shadow account does the same calls, funded from your private balance in the privacy pool. It holds the positions, and exits go back to your private balance, which you can add to from your wallet in the Portfolio. Nothing on-chain links the shadow account to your wallet, but its balances, calls, amounts and timing are public. It needs a wallet with Starknet Wallet API 0.10.4, such as Ready or Xverse.
 
 Rates are in STRK, not dollars.
 
@@ -94,11 +95,49 @@ sncast --account dev invoke --network sepolia --contract-address <MARKET_ADDRESS
 
 STRK on Starknet is `0x04718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938d`.
 
+### Open another market
+
+Each maturity is a market of its own: a YT with its PT, a pool, a router and an offer board, all on the same SY, so one deposit cap covers them together. The owner opens one from the app: connect the owner wallet, go to the Market tab and choose Open a market in the owner controls. One transaction deploys the contracts through the Universal Deployer and makes the first deposit, which sets the starting rate. The classes are declared already, so it costs about 1 STRK in fees (December 2026).
+
+The maturities on offer are the entries with `open` in `MARKETS`, in `app/src/config.ts`. Each can be opened until two days before it matures. The app shows a market to everyone once its pool is on chain.
+
+The addresses are in the settings before the contracts exist. They follow only from the class hashes and constructor arguments, with salt 0 and no tie to the sender. So changing a maturity, an anchor or anything in `OPENING` changes them. To offer another maturity, work out its addresses and add an entry:
+
+```
+cd app
+node --input-type=module <<'EOF'
+import { hash, shortString } from 'starknet';
+
+// The new market: maturity in Unix seconds (midnight UTC), the same date as text, and the anchor.
+const expiry = '1798675200', tag = '31DEC2026', anchor = '1001340000000000000';
+// The values of OPENING in src/config.ts.
+const owner = '0x01c24c047ab832c9ede0585a0f410d85f575bcf63ca2b1c3dd0718c285bc80fe';
+const sy = '0x022966c49cabe3f9789f44b72595899da2cc456b4b3e4da0b700a940dd1f6751';
+const classes = {
+  yt: '0x50b71207f8fea35495e815500bc12a571e5b4689f68bca99ba5f08f65190ea7',
+  pt: '0x599a2dadccfe63b9c4e4de1951cec63f9a7123c5f0726d829a577c5c9c3aad',
+  pool: '0x7938f237fc78a9ef634dd24b6b25e5d08204a60d5e0afa865dca0c5afc5f233',
+  router: '0x24741651a10d1159d0c02f8a865cc8746e39ff8be405d1c5dacb400701f9fa',
+  board: '0x20fb332780b46d8d48a8c6e89193986d60b976be195b1ddec3de39a594399b0',
+};
+
+const text = (s) => ['0', shortString.encodeShortString(s), String(s.length)];
+const at = (name, args, deployer = '0') => hash.calculateContractAddressFromHash('0', classes[name], args, deployer);
+const ptNames = [...text(`PT xSTRK ${tag}`), ...text(`PT-xSTRK-${tag}`)];
+const yt = at('yt', [...text(`YT xSTRK ${tag}`), ...text(`YT-xSTRK-${tag}`), ...ptNames, classes.pt, sy, expiry, owner, '50000000000000000', '0', owner]);
+const pt = at('pt', [...ptNames, sy, yt, expiry], yt);
+const pool = at('pool', [...text(`Veil LP xSTRK ${tag}`), ...text(`VLP-xSTRK-${tag}`), pt, '40000000000000000000', '0', anchor, '0', '2000000000000000', '0', '50', '0', owner, owner]);
+console.log({ yt, pt, pool, router: at('router', [pool]), board: at('board', [pt]) });
+EOF
+```
+
+As it stands, this prints the addresses of the 31 December 2026 entry. The anchor is the PT exchange rate the pool is centred on: `(1 + rate)^(days / 365)`, for the days from opening to maturity, with 18 decimals. Set `startBlock` to a recent block, since the app reads the market's events from there.
+
 ## Operations
 
 ### Who controls what
 
-Each contract has an owner, set in its constructor. On Sepolia the owner and treasury of all three is `0x01c24c047ab832c9ede0585a0f410d85f575bcf63ca2b1c3dd0718c285bc80fe`. The router and the offer board have no owner.
+Each contract has an owner, set in its constructor. On Sepolia the owner and treasury of all of them is `0x01c24c047ab832c9ede0585a0f410d85f575bcf63ca2b1c3dd0718c285bc80fe`. The router and the offer board have no owner.
 
 | Contract | Owner can | Guardian can | Anyone can, even when the pool is paused |
 |---|---|---|---|
@@ -110,7 +149,7 @@ Ownership moves in two steps, with OpenZeppelin's two-step `Ownable`. `transfer_
 
 The guardian is a second wallet that can stop things but not start them: it can pause the pool and lower the deposit cap, and only the owner can resume trading or raise the cap. There is none until the owner sets one with `set_guardian` on SY and Market; the zero address removes it.
 
-When the owner wallet is connected, the Market tab shows owner controls: pause or resume the pool, change the cap, change the fee, set the guardian, hand over ownership, and the checks below. A wallet proposed as the next owner sees an Accept button there, and the guardian sees Pause the pool and Lower cap. Each is a transaction you confirm in your wallet.
+When the owner wallet is connected, the Market tab shows owner controls: pause or resume the pool, change the cap, change the fee, set the guardian, hand over ownership, open another market, and the checks below. A wallet proposed as the next owner sees an Accept button there, and the guardian sees Pause the pool and Lower cap. Each is a transaction you confirm in your wallet.
 
 ### Before mainnet
 
@@ -119,7 +158,7 @@ When the owner wallet is connected, the Market tab shows owner controls: pause o
 - **An audit.** The contracts are not audited.
 - **A low cap.** Start with a small `supply_cap` and raise it as the contracts prove out.
 - **Monitoring.** Point the monitor below at the mainnet addresses and a mainnet RPC, and run it from something that is always on. GitHub's schedule leaves gaps of hours.
-- **The app.** Set the mainnet addresses, `ANONYMIZER_ADDRESS`, `NETWORK_NAME`, `CHAIN_ID`, `EXPLORER_URL` and an RPC that serves events and old blocks. Set `RATE_SOURCE` to `null` and leave `FAUCET_URL` empty.
+- **The app.** Set the mainnet addresses in `MARKETS`, the owner, SY and class hashes in `OPENING`, `ANONYMIZER_ADDRESS`, `NETWORK_NAME`, `CHAIN_ID`, `EXPLORER_URL` and an RPC that serves events and old blocks. Set `RATE_SOURCE` and `RETIRED` to `null` and leave `FAUCET_URL` empty.
 
 ### Emergencies
 
@@ -142,7 +181,7 @@ sncast --account dev invoke --network sepolia --contract-address <MARKET_ADDRESS
 
 ### Monitoring
 
-`.github/workflows/monitor.yml` reads the Sepolia contracts on a schedule, and on demand from the Actions tab. It asks GitHub for three runs an hour, but GitHub starts scheduled runs late and skips some: in its first three days, an hourly schedule ran every 3 to 10 hours. A run fails when something needs the owner, and GitHub emails whoever last changed the schedule in that file. Each run lists its checks in the run summary:
+`.github/workflows/monitor.yml` reads the contracts of the 30 June 2027 market on a schedule, and on demand from the Actions tab. It does not watch markets opened from the app. It asks GitHub for three runs an hour, but GitHub starts scheduled runs late and skips some: in its first three days, an hourly schedule ran every 3 to 10 hours. A run fails when something needs the owner, and GitHub emails whoever last changed the schedule in that file. Each run lists its checks in the run summary:
 
 - the pool is trading, unless `EXPECT_PAUSED` is set to `'true'` in the workflow while it is paused on purpose
 - the owner of SY, YT and Market, and the treasury of YT and Market, are the expected addresses
@@ -153,7 +192,7 @@ sncast --account dev invoke --network sepolia --contract-address <MARKET_ADDRESS
 - the pool's fixed rate is between 0.5% and 30% a year
 - more than two weeks are left to maturity
 
-It needs no secrets: it only reads public state through a public RPC. The owner controls in the app show the same checks.
+It needs no secrets: it only reads public state through a public RPC. The owner controls in the app show the same checks for the market on screen.
 
 ## App
 
@@ -165,16 +204,20 @@ npm run dev
 
 Set the deployed addresses in `app/src/config.ts`:
 
-- `YT_ADDRESS`: required. SY, PT, xSTRK and STRK are read from it.
-- `MARKET_ADDRESS` and `ROUTER_ADDRESS`: turn on the pool. Leave them empty to show a simulated rate, with Lock splitting deposits into PT and YT.
-- `BOARD_ADDRESS`: turns on PT offers.
-- `POOL_START_BLOCK`: the block the pool was deployed in. The Market tab reads trades from there on.
+- `MARKETS`: one entry for each maturity. The first that has not matured opens by default.
+  - `yt`: SY, PT, xSTRK and STRK are read from it.
+  - `pool` and `router`: leave both empty to show a simulated rate, with Lock splitting deposits into PT and YT.
+  - `board`: turns on PT offers. Leave it empty for none.
+  - `startBlock`: the block the pool was deployed in, or one shortly before. Trades and the history are read from there on.
+  - `open`: only for a market the owner can still open from the app, as described above.
+- `OPENING`: the owner, SY, class hashes and pool settings used to open one.
 - `RATE_SOURCE`: where the xSTRK rate chart, the yield comparison and the calculator read xSTRK from. xSTRK earns nothing on Sepolia, so they use mainnet's, labelled as such, and fall back to Sepolia's when it cannot be read. Trades always use this network's rate.
 - `RETIRED`: an earlier deployment of the same market. The app offers to move whatever a connected wallet still holds there. Set it to `null` for none.
+- `SLIPPAGE_BPS` and `LOCK_SLIPPAGE`: price limits. The one for buying PT is a share of the yearly rate, so it does not take up the yield of a short market.
 
 `DAPP_NAME` picks each user's shadow account. Do not change it once people use private mode.
 
-The app uses a public Sepolia RPC. To use your own, set `VITE_STARKNET_RPC_URL`. The xSTRK rate chart needs a node that answers calls at old blocks, and the pool's swap fees need one that serves events.
+The app uses a public Sepolia RPC. To use your own, set `VITE_STARKNET_RPC_URL`. The xSTRK rate chart needs a node that answers calls at old blocks. The pool's swap fees and the Portfolio's history need one that serves events, and the history asks for several contracts at once, as Starknet RPC 0.10 allows.
 
 On a phone, open the site in a wallet app's own browser. When the app finds no wallet on a phone, it offers a link that opens the page in Xverse, and a button that copies the link for other wallets.
 

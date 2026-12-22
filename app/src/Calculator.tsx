@@ -7,6 +7,7 @@ import {
   lockedApy,
   lpEarnings,
   ptForSy,
+  ptToAsk,
   quoteBuyPt,
   roomToBuyYt,
   roomToLock,
@@ -21,7 +22,7 @@ const YEAR = 365 * 86400;
 function startAmount({ pool, state }: ActionProps): string {
   if (!pool || state.expired) return '100';
   try {
-    const most = roomToLock(pool, state.index, state.rate, Math.floor(Date.now() / 1000), 0n, 0.9)?.strk ?? 0n;
+    const most = roomToLock(pool, state.index, state.rate, Math.floor(Date.now() / 1000), 0.87)?.strk ?? 0n;
     return String([100, 50, 20, 10, 5, 2].find((n) => BigInt(n) * ONE <= most) ?? 1);
   } catch {
     return '100';
@@ -43,7 +44,10 @@ type Outcome = {
  */
 export function Calculator(p: ActionProps) {
   const { market, state, pool, floating } = p;
-  const [text, setText] = useState(() => startAmount(p));
+  const [typed, setTyped] = useState<string | null>(null);
+  // Until something is typed, each market starts with an amount its pool can take.
+  const start = useMemo(() => startAmount(p), [market.yt, pool === null]);
+  const text = typed ?? start;
   // Null follows the default: what xSTRK earned last month when it grew, else an estimate.
   const [picked, setPicked] = useState<number | null>(null);
   const amount = parseUnits(text) ?? 0n;
@@ -65,7 +69,7 @@ export function Calculator(p: ActionProps) {
     let yt: bigint | null = null;
     try {
       const pt = ptForSy(pool, state.index, at, sy);
-      if (pt > 0n && fits(quoteBuyPt(pool, state.index, at, pt))) lock = less(pt, SLIPPAGE_BPS.buyPt);
+      if (pt > 0n && fits(quoteBuyPt(pool, state.index, at, pt))) lock = ptToAsk(pt, market.expiry, at);
     } catch {
       lock = null;
     }
@@ -76,7 +80,7 @@ export function Calculator(p: ActionProps) {
       yt = null;
     }
     return { lock, yt };
-  }, [pool, amount, state.expired, state.rate, state.index]);
+  }, [pool, amount, market.expiry, state.expired, state.rate, state.index]);
 
   const lockRate = quotes?.lock ? lockedApy(amount, quotes.lock, market.expiry, at) : null;
   const locks = lockRate !== null && lockRate > 0;
@@ -94,7 +98,7 @@ export function Calculator(p: ActionProps) {
       }
     };
     return {
-      lock: locks ? null : under(() => roomToLock(pool, state.index, state.rate, at, SLIPPAGE_BPS.buyPt)?.strk ?? 0n),
+      lock: locks ? null : under(() => roomToLock(pool, state.index, state.rate, at)?.strk ?? 0n),
       yt: buys ? null : under(() => (roomToBuyYt(pool, state.index, at) * state.rate) / ONE),
     };
   }, [pool, amount, state.expired, state.index, state.rate, locks, buys]);
@@ -129,6 +133,9 @@ export function Calculator(p: ActionProps) {
   ];
 
   if (state.expired) return null;
+  // Over a short time two decimals would show no gain at all.
+  const gain = Math.max(...outcomes.slice(0, 2).map((o) => (o.due === null ? 0 : Math.abs(o.due - strk))));
+  const digits = gain > 0 && gain < 0.05 ? 4 : 2;
 
   return (
     <section className="list calc" aria-label="At maturity">
@@ -139,7 +146,7 @@ export function Calculator(p: ActionProps) {
           <span>You put in</span>
         </span>
         <span className="box-entry">
-          <NumberField label="You put in" text={text} setText={setText} />
+          <NumberField label="You put in" text={text} setText={setTyped} />
           <span className="token-static">STRK</span>
         </span>
       </label>
@@ -184,11 +191,11 @@ export function Calculator(p: ActionProps) {
               <span className="faint">{o.note}</span>
             </div>
             <div className="outcome-value">
-              <span className="num">{o.due === null ? '–' : `${formatFloat(o.due)} STRK`}</span>
+              <span className="num">{o.due === null ? '–' : `${formatFloat(o.due, digits)} STRK`}</span>
               {o.due !== null && strk > 0 && (
                 <span className={o.due >= strk ? 'faint num' : 'loss num'}>
                   {o.due >= strk ? '+' : '−'}
-                  {formatFloat(Math.abs(o.due - strk))}
+                  {formatFloat(Math.abs(o.due - strk), digits)}
                 </span>
               )}
             </div>

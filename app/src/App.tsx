@@ -1,16 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ActionPanel, type ActionSub, type ActionTab, type Mode, type PrivateBalances, type Run } from './Actions';
-import { EXPLORER_URL, FAUCET_URL, NETWORK_NAME, PRIVATE_WALLET_API, SIMULATED_APY, YT_ADDRESS } from './config';
+import { ActionPanel, Fact, type ActionProps, type ActionSub, type ActionTab, type Mode, type PrivateBalances, type Run } from './Actions';
+import { EXPLORER_URL, FAUCET_URL, MARKETS, NETWORK_NAME, PRIVATE_WALLET_API, SIMULATED_APY } from './config';
 import { Calculator } from './Calculator';
+import type { Activity } from './History';
 import { Market } from './Market';
-import { MoveNotice } from './Move';
-import { Portfolio, type Activity } from './Portfolio';
+import { MarketPicker } from './Markets';
+import { MoveNotice, useRetired } from './Move';
+import { Portfolio } from './Portfolio';
 import { impliedApy, type PoolState } from './lib/amm';
-import { boardEnabled, loadOffers, worthShowing, type Offer } from './lib/board';
+import { loadOffers, worthShowing, type Offer } from './lib/board';
 import {
   Reverted,
+  findMarkets,
   loadBalances,
-  loadMarket,
   loadMarketState,
   loadMonth,
   loadPoolState,
@@ -21,8 +23,9 @@ import {
   type MarketState,
   type Month,
 } from './lib/chain';
-import { CANCELLED, Stop, answered, errorText } from './lib/errors';
-import { readPrivateBalances, resolveShadow, supportsPrivate, type Shadow } from './lib/private';
+import { CANCELLED, Stop, answered, errorText, rawText } from './lib/errors';
+import { isPlanned } from './lib/open';
+import { offersPrivate, readPrivateBalances, resolveShadow, walletApi, type Shadow } from './lib/private';
 import { formatDate, formatRate, formatUnits, shortAddress } from './lib/units';
 import {
   connectWallet,
@@ -53,6 +56,14 @@ const VIEWS: { id: View; label: string; Icon: typeof IconLock }[] = [
 /** How long the forms wait for the network before they are free again. */
 const SLOW_AFTER = 120_000;
 
+/** Markets that are not on screen are read again after this long, or sooner when something changed. */
+const OTHERS_EVERY = 110_000;
+
+type Figures = { state: MarketState; pool: PoolState | null };
+
+/** The market that opens by default: the first in the settings that has not matured. */
+const firstOpen = (markets: MarketInfo[]) => markets.find((m) => m.expiry * 1000 > Date.now()) ?? markets[0] ?? null;
+
 /** A transaction in flight: waiting on the wallet (which builds the proof in private mode), then the network. */
 type Flow = {
   label: string;
@@ -62,7 +73,14 @@ type Flow = {
   /** Stops waiting for the wallet and frees the forms. */
   drop: () => void;
 };
-type Status = { text: string; tone: 'info' | 'ok' | 'error'; hash?: string; flow?: Flow };
+type Status = {
+  text: string;
+  tone: 'info' | 'ok' | 'error';
+  hash?: string;
+  flow?: Flow;
+  /** What to send along when asking for help: the wallet and the error in its own words. */
+  details?: string;
+};
 type Dialog = 'wallets' | 'account' | 'no-private' | 'about' | 'privacy' | null;
 
 export function App() {
@@ -75,11 +93,13 @@ export function App() {
   const [switchFailed, setSwitchFailed] = useState(false);
   const [dialog, setDialog] = useState<Dialog>(null);
 
-  const [market, setMarket] = useState<MarketInfo | null>(null);
-  const [state, setState] = useState<MarketState | null>(null);
-  const [pool, setPool] = useState<PoolState | null>(null);
-  const [offers, setOffers] = useState<Offer[] | null>(null);
-  /** Balances by address, so one account's never show under another. */
+  const [markets, setMarkets] = useState<MarketInfo[]>([]);
+  /** The YT address of the market picked to be on screen, if any. */
+  const [picked, setPicked] = useState<string | null>(null);
+  /* All by the market's YT address. */
+  const [figures, setFigures] = useState<Record<string, Figures>>({});
+  const [offers, setOffers] = useState<Record<string, Offer[]>>({});
+  /** By market and address, so one account's never show under another. */
   const [balances, setBalances] = useState<Record<string, Balances>>({});
   const [loadError, setLoadError] = useState<string | null>(null);
   /** Goes up to read the contracts' addresses, and the last month of the rate, once more. */
@@ -87,7 +107,8 @@ export function App() {
   const [month, setMonth] = useState<Month | 'failed' | null>(null);
 
   const [mode, setMode] = useState<Mode>('public');
-  const [privateApi, setPrivateApi] = useState<boolean | null>(null);
+  /** The Wallet API versions the wallet speaks. Null until it has said. */
+  const [api, setApi] = useState<string[] | null>(null);
   const [shadow, setShadow] = useState<Shadow | null>(null);
   const [resolving, setResolving] = useState(false);
   const [privateBalances, setPrivateBalances] = useState<PrivateBalances | null>(null);
@@ -112,18 +133,22 @@ export function App() {
 
   const user = account?.address ?? null;
   const holder = mode === 'private' ? (shadow?.address ?? null) : user;
-  const held = holder ? (balances[holder] ?? null) : null;
+  const market = markets.find((m) => m.yt === picked) ?? firstOpen(markets);
+  // The retired deployment moves to the market that opens by default, whichever is on screen.
+  const home = firstOpen(markets);
+  const retired = useRetired(home, holder);
 
   useEffect(() => walletStore.subscribe((next) => setWallets([...next])), []);
 
   // The contracts' addresses. Nothing can show without them, so a failed read is tried again.
+  const found = markets.length > 0;
   useEffect(() => {
-    if (!YT_ADDRESS || market) return;
+    if (found) return;
     let live = true;
     let timer = 0;
-    loadMarket().then(
-      (found) => {
-        if (live) setMarket(found);
+    findMarkets().then(
+      (all) => {
+        if (live) setMarkets(all);
       },
       (e: unknown) => {
         if (!live) return;
@@ -135,14 +160,26 @@ export function App() {
       live = false;
       window.clearTimeout(timer);
     };
-  }, [market, tries.market]);
+  }, [found, tries.market]);
+
+  /** Looks for markets opened since the page loaded. The ones already known keep their identity. */
+  const lookForMarkets = useCallback(async () => {
+    if (markets.length === 0 || markets.length === MARKETS.length) return;
+    const more = await findMarkets(markets).catch(() => []);
+    if (more.length === 0) return;
+    const order = (m: MarketInfo) => MARKETS.findIndex((c) => c.yt === m.yt);
+    setMarkets((all) =>
+      [...all, ...more.filter((m) => !all.some((k) => k.yt === m.yt))].sort((x, y) => order(x) - order(y)),
+    );
+  }, [markets]);
 
   // A month of the xSTRK rate: the Market chart, the floating yield and the calculator all use it.
+  const xstrk = market?.xstrk;
   useEffect(() => {
-    if (!market) return;
+    if (!xstrk) return;
     let live = true;
     let timer = 0;
-    loadMonth(market.xstrk).then(
+    loadMonth(xstrk).then(
       (loaded) => {
         if (live) setMonth(loaded);
       },
@@ -156,43 +193,61 @@ export function App() {
       live = false;
       window.clearTimeout(timer);
     };
-  }, [market, tries.month]);
+  }, [xstrk, tries.month]);
   const lastMonth = month === 'failed' ? null : month;
 
   // Only the acting address is polled, so the node is not asked about both together every 30 seconds.
-  const reads = useRef({ started: 0, shown: 0, offers: 0 });
-  const refresh = useCallback(async () => {
-    if (!market) return;
-    const turn = ++reads.current.started;
-    if (boardEnabled()) {
-      // Offers are an extra: nothing waits for them, and when they cannot be read the last ones stay.
-      loadOffers().then(
-        (found) => {
-          if (turn < reads.current.offers) return;
-          reads.current.offers = turn;
-          setOffers(found);
-        },
-        () => undefined,
-      );
-    }
-    try {
-      const [nextState, nextPool, nextHeld] = await Promise.all([
-        loadMarketState(market),
-        market.pool ? loadPoolState(market.pool) : Promise.resolve(null),
-        holder ? loadBalances(market, holder) : Promise.resolve(null),
+  const reads = useRef({ started: 0, shown: new Map<string, number>(), offers: new Map<string, number>(), others: 0 });
+  const readMarket = useCallback(
+    async (m: MarketInfo) => {
+      const turn = ++reads.current.started;
+      const { shown, offers: listed } = reads.current;
+      if (m.board) {
+        // Offers are an extra: nothing waits for them, and when they cannot be read the last ones stay.
+        loadOffers(m.board).then(
+          (open) => {
+            if (turn < (listed.get(m.yt) ?? 0)) return;
+            listed.set(m.yt, turn);
+            setOffers((all) => ({ ...all, [m.yt]: open }));
+          },
+          () => undefined,
+        );
+      }
+      const [state, pool, held] = await Promise.all([
+        loadMarketState(m),
+        m.pool ? loadPoolState(m.pool) : Promise.resolve(null),
+        holder ? loadBalances(m, holder) : Promise.resolve(null),
       ]);
       // An older read that took longer must not undo a newer one.
-      if (turn < reads.current.shown) return;
-      reads.current.shown = turn;
-      setState(nextState);
+      if (turn < (shown.get(m.yt) ?? 0)) return;
+      shown.set(m.yt, turn);
       // An empty pool cannot quote; treat it as not set up.
-      setPool(nextPool && nextPool.totalLp > 0n ? nextPool : null);
-      if (holder && nextHeld) setBalances((all) => ({ ...all, [holder]: nextHeld }));
-      setLoadError(null);
-    } catch (e) {
-      if (turn >= reads.current.shown) setLoadError(errorText(e));
-    }
-  }, [market, holder]);
+      setFigures((all) => ({ ...all, [m.yt]: { state, pool: pool && pool.totalLp > 0n ? pool : null } }));
+      if (holder && held) setBalances((all) => ({ ...all, [`${m.yt}:${holder}`]: held }));
+    },
+    [holder],
+  );
+  const refresh = useCallback(
+    async (everything = false) => {
+      if (!market) return;
+      const turn = reads.current.started + 1;
+      const main = readMarket(market);
+      if (everything || Date.now() - reads.current.others > OTHERS_EVERY) {
+        // The first time around, the search for markets has only just finished.
+        if (reads.current.others > 0) void lookForMarkets();
+        reads.current.others = Date.now();
+        // A failed read of these shows nowhere. Their last figures stay until the next one.
+        for (const m of markets) if (m !== market) readMarket(m).catch(() => undefined);
+      }
+      try {
+        await main;
+        setLoadError(null);
+      } catch (e) {
+        if (turn >= (reads.current.shown.get(market.yt) ?? 0)) setLoadError(errorText(e));
+      }
+    },
+    [market, markets, readMarket, lookForMarkets],
+  );
   const latestRefresh = useRef(refresh);
   latestRefresh.current = refresh;
 
@@ -203,7 +258,13 @@ export function App() {
     return () => window.clearTimeout(id);
   }, [loadError, market]);
 
-  useEffect(() => void refresh(), [refresh]);
+  // Every market at first, for another account and when one opens. After that, the one on screen.
+  const readFor = useRef<{ markets: MarketInfo[]; holder: string | null } | null>(null);
+  useEffect(() => {
+    const before = readFor.current;
+    readFor.current = { markets, holder };
+    void refresh(before?.markets !== markets || before.holder !== holder);
+  }, [refresh, markets, holder]);
 
   const again = useCallback(() => {
     if (market) void refresh();
@@ -247,7 +308,7 @@ export function App() {
     setWallet(null);
     setAccount(null);
     setBalances({});
-    setPrivateApi(null);
+    setApi(null);
     setDialog((open) => (open === 'account' ? null : open));
     forgetPrivate();
   }, [forgetPrivate]);
@@ -259,10 +320,10 @@ export function App() {
       showChain(await walletChain(w));
       setWallet(w);
       setAccount(next);
-      setPrivateApi(null);
+      setApi(null);
       setDialog((open) => (open === 'wallets' ? null : open));
       rememberWallet(w.name);
-      setPrivateApi(await supportsPrivate(w));
+      setApi(await walletApi(w));
     } catch (e) {
       if (!silent) setStatus({ tone: 'error', text: errorText(e) });
     }
@@ -357,6 +418,25 @@ export function App() {
     }
   }
 
+  /** An error with the wallet it came from, to copy. Your own addresses are taken out, so it links nothing by itself. */
+  function report(what: string, e: unknown): string {
+    const mine = new Map([user, shadow?.address].flatMap((a, i) => (a ? [[BigInt(a), i === 0 ? '(my wallet)' : '(my shadow account)']] : [])));
+    return [
+      `Veil on ${NETWORK_NAME}, ${new Date().toISOString()}`,
+      `${what}, ${mode} mode`,
+      ...walletFacts().map(([name, value]) => `${name}: ${value}`),
+      rawText(e).replace(/0x[0-9a-f]+/gi, (hex) => mine.get(BigInt(hex)) ?? hex),
+    ].join('\n');
+  }
+
+  function walletFacts(): [string, string][] {
+    return [
+      ['Wallet', wallet?.name ?? 'None'],
+      ['Wallet API', api === null ? 'Not read yet' : api.length > 0 ? api.join(', ') : 'It does not say'],
+      ['Network', onChain ? NETWORK_NAME : (otherChain ?? 'Another network')],
+    ];
+  }
+
   async function chooseMode(next: Mode) {
     if (next === 'public') {
       if (resolving) setStatus(null);
@@ -373,9 +453,10 @@ export function App() {
     setResolving(true);
     try {
       // Right after connecting, the wallet may still be saying what it supports.
-      const offered = privateApi ?? (await answered(supportsPrivate(wallet)));
+      const versions = api ?? (await answered(walletApi(wallet)));
       if (!wanted()) return;
-      if (!offered) return setDialog('no-private');
+      if (api === null) setApi(versions);
+      if (!offersPrivate(versions)) return setDialog('no-private');
       if (!onChain) return setStatus({ tone: 'error', text: `Switch your wallet to ${NETWORK_NAME} first.` });
       if (!shadow) {
         setStatus({ tone: 'info', text: 'Getting your shadow account from your wallet.' });
@@ -386,7 +467,7 @@ export function App() {
       }
       setMode('private');
     } catch (e) {
-      if (wanted()) setStatus({ tone: 'error', text: errorText(e) });
+      if (wanted()) setStatus({ tone: 'error', text: errorText(e), details: report('Opening private mode', e) });
     } finally {
       if (wanted()) setResolving(false);
     }
@@ -402,7 +483,7 @@ export function App() {
         xstrk: found.get(toAddress(market.xstrk)) ?? 0n,
       });
     } catch (e) {
-      setStatus({ tone: 'error', text: errorText(e) });
+      setStatus({ tone: 'error', text: errorText(e), details: report('Reading the private balance', e) });
     } finally {
       setReadingPrivate(false);
     }
@@ -450,7 +531,7 @@ export function App() {
       const text = errorText(e);
       if (text === CANCELLED || e instanceof Stop) forget();
       else note({ status: 'failed' });
-      setStatus({ tone: 'error', text });
+      setStatus({ tone: 'error', text, details: text === CANCELLED || e instanceof Stop ? undefined : report(label, e) });
       letGo();
       // The figures on screen were out of date.
       if (e instanceof Stop) void latestRefresh.current();
@@ -466,15 +547,15 @@ export function App() {
         setStatus({ tone: 'ok', text: `${label} confirmed.`, hash });
         // Private notes changed: hide the old figures until the wallet shares them again.
         if (txMode === 'private') setPrivateBalances(null);
-        await latestRefresh.current();
+        await latestRefresh.current(true);
         // Public nodes can run a block or two behind the one that confirmed it.
-        window.setTimeout(() => void latestRefresh.current(), 6000);
+        window.setTimeout(() => void latestRefresh.current(true), 6000);
         return true;
       },
       (e: unknown) => {
         if (e instanceof Reverted) {
           note({ status: 'failed' });
-          setStatus({ tone: 'error', text: `${label} failed. ${errorText(e)}`, hash });
+          setStatus({ tone: 'error', text: `${label} failed. ${errorText(e)}`, hash, details: report(label, e) });
           return false;
         }
         setStatus({ tone: 'info', text: `${label} is still waiting for the network. Check it on Voyager.`, hash });
@@ -504,7 +585,8 @@ export function App() {
     toTop(next === view ? glide() : 'instant');
   }
 
-  function openAction(next: ActionTab, side: ActionSub | null = null) {
+  function openAction(next: ActionTab, side: ActionSub | null = null, yt: string | null = null) {
+    if (yt) setPicked(yt);
     setTab(next);
     setSub(side);
     setVisit((v) => v + 1);
@@ -513,36 +595,44 @@ export function App() {
   }
 
   const canSign = !!user && onChain && !busy;
-  const shared =
-    market && state
-      ? {
-          mode,
-          market,
-          state,
-          pool,
-          user,
-          holder,
-          held,
-          privateBalances,
-          canSign,
-          run,
-          connect: openConnect,
-          onChain,
-          switchChain: () => void changeChain(),
-          showPrivate: () => void showPrivate(),
-          readingPrivate,
-          offers: offers?.filter((o) => worthShowing(o, holder ? toAddress(holder) : null)) ?? null,
-          showOffers: () => {
-            setView('market');
-            window.setTimeout(() => document.querySelector('.offers')?.scrollIntoView({ behavior: glide() }), 50);
-          },
-          month,
-          floating: lastMonth?.yearly ?? null,
-          pace: lastMonth?.here ?? null,
-          elsewhere: lastMonth?.elsewhere ?? null,
-          explainPrivacy: () => setDialog('privacy'),
-        }
-      : null;
+  /** What the screens need to show one market and act in it. Null until its figures are read. */
+  function propsFor(m: MarketInfo): ActionProps | null {
+    const shown = figures[m.yt];
+    if (!shown) return null;
+    return {
+      mode,
+      market: m,
+      state: shown.state,
+      pool: shown.pool,
+      user,
+      holder,
+      held: holder ? (balances[`${m.yt}:${holder}`] ?? null) : null,
+      privateBalances,
+      canSign,
+      run,
+      connect: openConnect,
+      onChain,
+      switchChain: () => void changeChain(),
+      showPrivate: () => void showPrivate(),
+      readingPrivate,
+      offers: offers[m.yt]?.filter((o) => worthShowing(o, holder ? toAddress(holder) : null)) ?? null,
+      showOffers: () => {
+        setPicked(m.yt);
+        setView('market');
+        window.setTimeout(() => document.querySelector('.offers')?.scrollIntoView({ behavior: glide() }), 50);
+      },
+      showPortfolio: () => show('portfolio'),
+      month,
+      floating: lastMonth?.yearly ?? null,
+      pace: lastMonth?.here ?? null,
+      elsewhere: lastMonth?.elsewhere ?? null,
+      explainPrivacy: () => setDialog('privacy'),
+    };
+  }
+  const every = markets.flatMap((m) => propsFor(m) ?? []);
+  const shared = every.find((p) => p.market === market) ?? null;
+  const pool = shared?.pool ?? null;
+  const atHome = every.find((p) => p.market === home);
 
   return (
     <div className="app" data-mode={mode}>
@@ -603,11 +693,9 @@ export function App() {
         </div>
       )}
 
-      {shared && onChain && <MoveNotice key={user ?? ''} {...shared} />}
+      {atHome && onChain && <MoveNotice key={user ?? ''} {...atHome} retired={retired} />}
 
-      {!YT_ADDRESS ? (
-        <p className="setup">Set YT_ADDRESS in src/config.ts to the deployed YT contract.</p>
-      ) : !shared ? (
+      {!shared ? (
         <div className="setup" role="status">
           <p>{loadError ? `Could not read the market. ${loadError}` : 'Reading the market…'}</p>
           {loadError && (
@@ -625,13 +713,18 @@ export function App() {
         </div>
       ) : (
         <main className="grid" data-view={view}>
+          {markets.length > 1 && (
+            <div className="area in-lock in-market area-picker">
+              <MarketPicker markets={markets} figures={figures} current={shared.market} choose={setPicked} />
+            </div>
+          )}
           <div className="area in-lock area-identity">
             <Identity
               mode={mode}
               market={shared.market}
               pool={pool}
               holder={holder}
-              held={held}
+              held={shared.held}
               connected={!!user}
               about={() => setDialog('about')}
               privacy={() => setDialog('privacy')}
@@ -644,10 +737,14 @@ export function App() {
             <Calculator {...shared} />
           </div>
           <div className="area in-portfolio area-portfolio">
-            <Portfolio {...shared} open={openAction} activity={activity} />
+            <Portfolio {...shared} every={every} retired={retired.worth} open={openAction} activity={activity} />
           </div>
           <div className="area in-market area-market">
-            <Market {...shared} />
+            <Market
+              {...shared}
+              unopened={MARKETS.filter(isPlanned).filter((c) => !markets.some((m) => m.yt === c.yt))}
+              opened={setPicked}
+            />
           </div>
           {loadError && (
             <p className="problem area-note">
@@ -687,7 +784,10 @@ export function App() {
       )}
       {status && !status.flow && (
         <div className={`toast ${status.tone}`} role="status">
-          <span>{status.text}</span>
+          <span>
+            {status.text}
+            {status.details && <CopyButton plain text={status.details} label="Copy details" done="Copied" />}
+          </span>
           {status.hash && (
             <a className="icon-link" href={`${EXPLORER_URL}/tx/${status.hash}`} target="_blank" rel="noreferrer">
               Voyager <IconOut size={16} />
@@ -721,7 +821,10 @@ export function App() {
       {dialog === 'account' && wallet && user && (
         <Sheet title={wallet.name} onClose={() => setDialog(null)}>
           <AccountDetails address={user} />
-          <p className="sheet-text">{onChain ? `Connected on ${NETWORK_NAME}.` : `On ${otherChain ?? 'another network'}.`}</p>
+          <dl className="facts wallet-facts">
+            <Fact term="Network">{onChain ? NETWORK_NAME : (otherChain ?? 'Another network')}</Fact>
+            <Fact term="Private mode">{api === null ? 'Checking…' : offersPrivate(api) ? 'Supported' : 'Not in this wallet yet'}</Fact>
+          </dl>
           <button type="button" className="pill" onClick={() => void disconnect()}>
             Disconnect
           </button>
@@ -740,6 +843,19 @@ export function App() {
             Private mode needs a wallet with Starknet Wallet API {PRIVATE_WALLET_API}, such as Ready or Xverse.
             {wallet ? ` ${wallet.name} does not offer it yet.` : ''}
           </p>
+          <dl className="facts wallet-facts">
+            {walletFacts().map(([name, value]) => (
+              <Fact key={name} term={name}>
+                {value}
+              </Fact>
+            ))}
+            <Fact term="Needed">{PRIVATE_WALLET_API} or later</Fact>
+          </dl>
+          <CopyButton
+            text={[`Veil on ${NETWORK_NAME}, private mode`, ...walletFacts().map(([name, value]) => `${name}: ${value}`)].join('\n')}
+            label="Copy these details"
+            done="Copied"
+          />
           <Privacy />
         </Sheet>
       )}

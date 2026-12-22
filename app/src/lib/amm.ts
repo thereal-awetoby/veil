@@ -4,6 +4,8 @@
  * the index or the time moves.
  */
 
+import { LOCK_SLIPPAGE } from '../config';
+
 const ONE = 10n ** 18n;
 const ONE_36 = 10n ** 36n;
 const LN2_36 = 693147180559945309417232121458176568n;
@@ -162,22 +164,31 @@ export function smallLockApy(s: PoolState, index: bigint, rate: bigint, now: num
   return lockedApy((sy * rate) / ONE, ptForSy(s, index, now, sy), s.expiry, now);
 }
 
+/** The least that is kept back from a PT quote. PT gains this much in under an hour, even near maturity. */
+const LEAST_MARGIN = 0.000005;
+
+/** PT to ask for when the pool quotes `pt`: a little less, so the trade still fits if the price moves first. */
+export function ptToAsk(pt: bigint, expiry: number, now: number): bigint {
+  const years = Math.max(0, expiry - now) / Number(YEAR);
+  const margin = Math.max(LEAST_MARGIN, LOCK_SLIPPAGE * years);
+  return (pt * (ONE - BigInt(Math.round(margin * 1e18)))) / ONE;
+}
+
 /**
  * The most STRK the pool still locks at `share` of the rate of a very small lock or better, and
- * that rate. `marginBps` comes off the PT, as in the Lock form. Null when it cannot lock any.
+ * that rate, with the margin that the Lock form keeps back. Null when it cannot lock any.
  */
 export function roomToLock(
   s: PoolState,
   index: bigint,
   rate: bigint,
   now: number,
-  marginBps: bigint,
   share = 0.5,
 ): { strk: bigint; apy: number } | null {
   const apy = smallLockApy(s, index, rate, now) * share;
   if (!(apy > 0)) return null;
   const cost = (pt: bigint) => (quoteBuyPt(s, index, now, pt) * rate) / ONE;
-  const pt = largest((x) => lockedApy(cost(x), less(x, marginBps), s.expiry, now) >= apy, s.totalPt);
+  const pt = largest((x) => lockedApy(cost(x), ptToAsk(x, s.expiry, now), s.expiry, now) >= apy, s.totalPt);
   return pt > 0n ? { strk: cost(pt), apy } : null;
 }
 

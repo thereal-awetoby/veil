@@ -13,7 +13,8 @@ import {
   useSpend,
   type ActionProps,
 } from './Actions';
-import { BOARD_ADDRESS, EXPLORER_URL, FAUCET_URL, NETWORK_NAME, RATE_SOURCE, SIMULATED_APY, SLIPPAGE_BPS } from './config';
+import { EXPLORER_URL, FAUCET_URL, MARKETS, NETWORK_NAME, OPENING, RATE_SOURCE, SIMULATED_APY, SLIPPAGE_BPS } from './config';
+import { OpenMarket, canOpen } from './Markets';
 import {
   fairSy,
   impliedApy,
@@ -51,8 +52,8 @@ import {
   type PoolActivity,
   type RatePoint,
 } from './lib/chain';
-import { boardEnabled } from './lib/board';
 import { holdTo } from './lib/errors';
+import type { Planned } from './lib/open';
 import { runInShadow } from './lib/private';
 import { Offers } from './Offers';
 import {
@@ -98,14 +99,23 @@ function supplyOf({ pool, state, pace }: ActionProps): Supply | null {
   return { earnings: lpEarnings(pool, state.rate, Math.floor(Date.now() / 1000), xstrkApy), xstrkApy, assumed: pace === null };
 }
 
-export function Market(p: ActionProps) {
+type MarketProps = ActionProps & {
+  /** Markets in the settings that are not on chain yet. */
+  unopened: Planned[];
+  /** Puts a market on screen by its YT address, once it is found. */
+  opened: (yt: string) => void;
+};
+
+export function Market({ unopened, opened, ...p }: MarketProps) {
   const { market, state, pool } = p;
   const [days, setDays] = useState<number>(30);
   const [sheet, setSheet] = useState<'add' | 'remove' | null>(null);
   const [cache, setCache] = useState<Record<number, Loaded>>({});
   const [shown, setShown] = useState<number | null>(null);
   const [asTable, setAsTable] = useState(false);
-  const [activity, setActivity] = useState<Activity>(null);
+  // With the pool it is about, so one market's trades never show under another.
+  const [trades, setTrades] = useState<{ of: string; read: Activity } | null>(null);
+  const activity = trades !== null && trades.of === market.pool ? trades.read : null;
 
   // The app reads the last month once for everyone; the other ranges are read here.
   const appMonth = p.month;
@@ -141,19 +151,19 @@ export function Market(p: ActionProps) {
     const address = market.pool;
     if (!address) return;
     let live = true;
-    loadPoolActivity(address, FEE_DAYS).then(
-      (a) => {
-        if (live) setActivity(a);
+    loadPoolActivity(address, market.since, FEE_DAYS).then(
+      (read) => {
+        if (live) setTrades({ of: address, read });
       },
       () => {
         // Keep the trades already shown if reading them again fails.
-        if (live) setActivity((shown) => (shown === null || shown === 'failed' ? 'failed' : shown));
+        if (live) setTrades((shown) => (shown?.of === address && shown.read !== null ? shown : { of: address, read: 'failed' }));
       },
     );
     return () => {
       live = false;
     };
-  }, [market.pool, poolKey]);
+  }, [market.pool, market.since, poolKey]);
 
   const loaded = shown === null ? undefined : cache[shown];
   const history = loaded && loaded !== 'failed' ? loaded : null;
@@ -227,7 +237,7 @@ export function Market(p: ActionProps) {
           </Fact>
           {pool ? (
             <>
-              <Fact term="Fixed rate">{formatRate(impliedApy(pool))} a year</Fact>
+              {!state.expired && <Fact term="Fixed rate">{formatRate(impliedApy(pool))} a year</Fact>}
               <Fact term="PT price">{state.expired ? '1 STRK' : `${ptPrice(pool, Math.floor(Date.now() / 1000)).toFixed(4)} STRK`}</Fact>
               <Fact term="In the pool">
                 {poolAmount(pool.totalPt)} PT, {poolAmount((pool.totalSy * state.rate) / ONE)} STRK in SY
@@ -252,7 +262,7 @@ export function Market(p: ActionProps) {
               <ContractLink name="YT" address={market.yt} />
               {market.pool && <ContractLink name="Pool" address={market.pool} />}
               {market.router && <ContractLink name="Router" address={market.router} />}
-              {BOARD_ADDRESS && <ContractLink name="Offer board" address={BOARD_ADDRESS} />}
+              {market.board && <ContractLink name="Offer board" address={market.board} />}
             </span>
           </Fact>
         </dl>
@@ -285,8 +295,8 @@ export function Market(p: ActionProps) {
         )}
       </section>
       {pool && <RecentTrades activity={activity} rate={state.rate} />}
-      {boardEnabled() && <Offers {...p} defaultApy={pool ? impliedApy(pool) : SIMULATED_APY} />}
-      {p.mode === 'public' && p.user && <OwnerControls {...p} />}
+      {market.board && <Offers key={market.board} {...p} defaultApy={pool ? impliedApy(pool) : SIMULATED_APY} />}
+      {p.mode === 'public' && p.user && <OwnerControls key={market.yt} {...p} unopened={unopened} opened={opened} />}
     </>
   );
 }
@@ -356,11 +366,11 @@ type Role = { name: string; address: string };
  * Pausing, the deposit cap, the fee on yield, the guardian and handing over ownership. Only the
  * owner wallet, a wallet proposed as the next owner and the guardian see this.
  */
-function OwnerControls(p: ActionProps) {
+function OwnerControls({ unopened, opened, ...p }: MarketProps) {
   const { market, state, pool, user } = p;
   const [owners, setOwners] = useState<Owners | null>(null);
   const [treasuryInterest, setTreasuryInterest] = useState<bigint | null>(null);
-  const [sheet, setSheet] = useState<'cap' | 'fee' | 'guardian' | 'handover' | null>(null);
+  const [sheet, setSheet] = useState<'cap' | 'fee' | 'guardian' | 'handover' | 'open' | null>(null);
   const [reload, setReload] = useState(0);
 
   useEffect(() => {
@@ -407,6 +417,7 @@ function OwnerControls(p: ActionProps) {
   ];
   const guardians = [owners.guardian.sy, owners.guardian.pool].filter((g): g is string => g !== null);
   const checks = healthChecks(p, owners, me);
+  const openable = toAddress(OPENING.owner) === me && toAddress(OPENING.sy) === market.sy ? unopened.filter(canOpen) : [];
   const changed = () => setReload((n) => n + 1);
 
   async function collectTreasury() {
@@ -550,6 +561,14 @@ function OwnerControls(p: ActionProps) {
       {ownsPool && (
         <p className="fine">Pausing stops swaps and new liquidity. Withdrawing liquidity, redeeming and offers keep working.</p>
       )}
+      {openable.length > 0 && (
+        <div className="offer-tip">
+          <span>You can open another market, with its own maturity and pool.</span>
+          <button type="button" className="pill" onClick={() => setSheet('open')}>
+            Open a market
+          </button>
+        </div>
+      )}
       <h3 className="list-subtitle">Checks</h3>
       <dl className="facts checks">
         {checks.map((c) => (
@@ -566,7 +585,9 @@ function OwnerControls(p: ActionProps) {
         ))}
       </dl>
       <p className="fine">
-        A few times a day the same checks run from GitHub, which emails you when one fails. See Operations in the README.
+        {isMonitored(market)
+          ? 'A few times a day the same checks run from GitHub, which emails you when one fails. See Operations in the README.'
+          : 'The checks that run from GitHub do not cover this market.'}
       </p>
       {treasuryInterest !== null && treasuryInterest > 0n && (
         <div className="offer-tip">
@@ -580,6 +601,18 @@ function OwnerControls(p: ActionProps) {
             </button>
           )}
         </div>
+      )}
+      {sheet === 'open' && (
+        <Sheet title="Open a market" onClose={() => setSheet(null)}>
+          <OpenMarket
+            {...p}
+            options={openable}
+            done={(yt) => {
+              setSheet(null);
+              opened(yt);
+            }}
+          />
+        </Sheet>
       )}
       {sheet === 'cap' && (
         <Sheet title="Deposit cap" onClose={() => setSheet(null)}>
@@ -630,6 +663,9 @@ function guardianText(guardians: string[], me: string): string {
 
 type Health = { name: string; value: string; ok: boolean };
 
+/** The monitor watches the market it was set up for, not the ones opened from the app. */
+const isMonitored = (market: ActionProps['market']) => !MARKETS.some((c) => c.yt === market.yt && c.open);
+
 /** What the monitor checks, read here from the state the app already has. */
 function healthChecks(p: ActionProps, owners: Owners, me: string): Health[] {
   const { state, pool, market } = p;
@@ -647,7 +683,7 @@ function healthChecks(p: ActionProps, owners: Owners, me: string): Health[] {
     list.push({ name: 'Pool fixed rate', value: `${formatRate(apy)} a year`, ok: apy > 0.005 && apy < 0.3 });
   }
   const days = daysUntil(market.expiry);
-  list.push({ name: 'Maturity', value: state.expired ? 'Matured' : `${days} days left`, ok: state.expired || days > 14 });
+  list.push({ name: 'Maturity', value: state.expired ? 'Matured' : `${days} days left`, ok: state.expired || days > 14 || !isMonitored(market) });
   const all = [owners.sy, owners.yt, ...(owners.pool ? [owners.pool] : [])];
   list.push({
     name: 'Owner',
@@ -852,7 +888,7 @@ export function AddLiquidity(p: ActionProps & { pool: PoolState; activity: Activ
     const ok = await p.run('Add liquidity', async () => {
       const [fresh, freshState, sy] = await Promise.all([loadPoolState(poolAddress), loadMarketState(market), spend.exactSy()]);
       const { lp } = quoteAddLiquidity(fresh, freshState.index, sy);
-      holdTo(lp, quote.lp, SLIPPAGE_BPS.sell);
+      holdTo(lp, less(quote.lp, SLIPPAGE_BPS.sell));
       return spend.wrap(holder, addLiquidityCalls(market, holder, spend.source.token, amount, less(lp, SLIPPAGE_BPS.sell)));
     });
     if (ok) p.done();
@@ -900,7 +936,7 @@ export function RemoveLiquidity(p: ActionProps & { pool: PoolState; done: () => 
     const ok = await p.run('Withdraw liquidity', async () => {
       const poolNow = await loadPoolState(poolAddress);
       const fresh = quoteRemoveLiquidity(poolNow, amount);
-      holdTo(value(fresh, poolNow), value(out, pool), SLIPPAGE_BPS.sell);
+      holdTo(value(fresh, poolNow), less(value(out, pool), SLIPPAGE_BPS.sell));
       const calls = removeLiquidityCalls(market, holder, amount, less(fresh.sy, SLIPPAGE_BPS.sell), less(fresh.pt, SLIPPAGE_BPS.sell));
       return mode === 'private' ? { kind: 'private', actions: runInShadow(market, user, calls, keep) } : { kind: 'public', calls };
     });
