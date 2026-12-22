@@ -1,8 +1,8 @@
 import { useMemo, useState } from 'react';
 import { Fact, Joint, KeepChoice, Primary, QuoteBox, type ActionProps } from './Actions';
 import { SLIPPAGE_BPS } from './config';
-import { Maturities } from './Markets';
-import { impliedApy, less, ptForSy, ptToAsk, quoteLock, roomToLock } from './lib/amm';
+import { MaturityButton } from './Markets';
+import { less, ptForSy, ptToAsk, quoteLock, roomToLock } from './lib/amm';
 import { buyPtCalls, loadMarketState, loadPoolState, toAddress } from './lib/chain';
 import { Stop, holdTo } from './lib/errors';
 import { leaveCalls, loadLeft, planLeave, type LeavePlan, type Left } from './lib/leave';
@@ -173,18 +173,6 @@ function LockAgain(p: FormProps & { targets: ActionProps[] }) {
 
   return (
     <>
-      {targets.length > 1 && (
-        <Maturities
-          options={targets.map((t) => ({
-            yt: t.market.yt,
-            expiry: t.market.expiry,
-            note: t.pool ? `${formatRate(impliedApy(t.pool))} a year` : '',
-          }))}
-          current={target.market.yt}
-          choose={setChosen}
-          dated
-        />
-      )}
       <Steps left={left} plan={plan} />
       <QuoteBox
         label="You lock"
@@ -200,6 +188,7 @@ function LockAgain(p: FormProps & { targets: ActionProps[] }) {
         digits={quote ? digitsFor(quote.pt, (quote.spent * state.rate) / ONE) : 2}
         unit="STRK"
         note={quote ? `${formatRate(quote.apy)} a year, fixed` : 'The pool cannot take this right now'}
+        side={<MaturityButton {...target} every={targets} choose={setChosen} about="pool" />}
       />
       {quote && rest > 0n && (
         <p className="hint">

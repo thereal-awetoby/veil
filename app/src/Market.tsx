@@ -15,7 +15,7 @@ import {
 } from './Actions';
 import { Chart } from './Chart';
 import { EXPLORER_URL, FAUCET_URL, MARKETS, NETWORK_NAME, OPENING, RATE_SOURCE, SIMULATED_APY, SLIPPAGE_BPS } from './config';
-import { OpenMarkets, canOpen } from './Markets';
+import { MaturityButton, OpenMarkets, canOpen, type Choice } from './Markets';
 import {
   fairSy,
   impliedApy,
@@ -66,11 +66,9 @@ import {
   formatRate,
   formatRounded,
   formatSmall,
-  formatSpan,
   formatUnits,
   parseUnits,
   shortAddress,
-  termName,
   toFloat,
 } from './lib/units';
 import { IconOut, Sheet, TokenMark } from './ui';
@@ -102,16 +100,14 @@ function supplyOf({ pool, state, pace }: ActionProps): Supply | null {
   return { earnings: lpEarnings(pool, state.rate, Math.floor(Date.now() / 1000), xstrkApy), xstrkApy, assumed: pace === null };
 }
 
-type MarketProps = ActionProps & {
-  /** One for each market whose figures are in. */
-  every: ActionProps[];
+type MarketProps = ActionProps & Choice & {
   /** Markets in the settings that are not on chain yet. */
   unopened: Planned[];
   /** Puts a market on screen by its YT address, once it is found. */
   opened: (yt: string) => void;
 };
 
-export function Market({ unopened, opened, every, ...p }: MarketProps) {
+export function Market({ unopened, opened, ...p }: MarketProps) {
   const { market, state, pool } = p;
   const [days, setDays] = useState<number>(30);
   const [sheet, setSheet] = useState<'add' | 'remove' | null>(null);
@@ -187,10 +183,13 @@ export function Market({ unopened, opened, every, ...p }: MarketProps) {
 
   return (
     <>
-      {pool && !state.expired && <RateCompare {...p} pool={pool} every={every} />}
+      {pool && !state.expired && <RateCompare {...p} pool={pool} />}
       <section className="market" aria-label="Market">
         <div className="market-head">
-          <h2 className="list-title">xSTRK rate{elsewhere && ` on ${elsewhere}`}</h2>
+          <div className="list-head">
+            <h2 className="list-title">xSTRK rate{elsewhere && ` on ${elsewhere}`}</h2>
+            {(!pool || state.expired) && <MaturityButton {...p} about="pool" />}
+          </div>
           <div className="hero-figure">
             {rate === null ? '–' : formatUnits(rate, 4)} <span className="unit">STRK per xSTRK</span>
           </div>
@@ -301,7 +300,7 @@ export function Market({ unopened, opened, every, ...p }: MarketProps) {
       </section>
       {pool && <RecentTrades activity={activity} rate={state.rate} />}
       {market.board && <Offers key={market.board} {...p} defaultApy={pool ? impliedApy(pool) : SIMULATED_APY} />}
-      {p.mode === 'public' && p.user && <OwnerControls key={market.yt} {...p} every={every} unopened={unopened} opened={opened} />}
+      {p.mode === 'public' && p.user && <OwnerControls key={market.yt} {...p} unopened={unopened} opened={opened} />}
     </>
   );
 }
@@ -310,17 +309,14 @@ export function Market({ unopened, opened, every, ...p }: MarketProps) {
 const poolAmount = (value: bigint) => (value >= 1000n * ONE ? formatUnits(value + ONE / 2n, 0) : formatRounded(value, 2));
 
 /**
- * The fixed rate of each maturity beside what xSTRK earned over the last month: bars on one scale
- * that starts at zero, each labelled with its value.
+ * The pool's fixed rate beside what xSTRK earned over the last month: two bars on one scale that
+ * starts at zero, each labelled with its value.
  */
-function RateCompare(p: ActionProps & { pool: PoolState; every: ActionProps[] }) {
-  const { pool, floating: pace, market, month, elsewhere, every } = p;
+function RateCompare(p: ActionProps & Choice & { pool: PoolState }) {
+  const { pool, floating: pace, market, month, elsewhere } = p;
   const on = elsewhere ? ` on ${elsewhere}` : '';
   const fixed = impliedApy(pool);
-  const terms = every
-    .flatMap((m) => (m.pool && !m.state.expired ? [{ yt: m.market.yt, expiry: m.market.expiry, apy: impliedApy(m.pool) }] : []))
-    .sort((a, b) => a.expiry - b.expiry);
-  const scale = Math.max(...terms.map((t) => t.apy), pace ?? 0, 0.01);
+  const scale = Math.max(fixed, pace ?? 0, 0.01);
   const width = (v: number) => `${(Math.max(0, v) / scale) * 100}%`;
   const due = formatDate(market.expiry);
   let read: string;
@@ -330,27 +326,25 @@ function RateCompare(p: ActionProps & { pool: PoolState; every: ActionProps[] })
     // From the rounded figures above it, so the three agree.
     const gap = (Math.round(fixed * 10000) - Math.round(pace * 10000)) / 10000;
     const against = `what xSTRK earned${on} over the last month.`;
-    const rate = terms.length > 1 ? `The ${termName(market.expiry)} rate` : 'The fixed rate';
-    read = gap === 0 ? `${rate} matches ${against}` : `${rate} is ${formatRate(Math.abs(gap))} a year ${gap > 0 ? 'above' : 'below'} ${against}`;
+    read = gap === 0 ? `The fixed rate matches ${against}` : `The fixed rate is ${formatRate(Math.abs(gap))} a year ${gap > 0 ? 'above' : 'below'} ${against}`;
     if (earnsNothing(p)) read += ` On ${NETWORK_NAME} it earns nothing.`;
   }
   return (
     <section className="list compare" aria-label="Fixed or floating">
-      <h2 className="list-title">Fixed or floating</h2>
+      <div className="list-head">
+        <h2 className="list-title">Fixed or floating</h2>
+        <MaturityButton {...p} about="pool" />
+      </div>
       <div className="bars">
-        {terms.map(({ yt, expiry, apy }) => (
-          <div key={yt} className="bar-row" title={`Fixed rate until ${formatDate(expiry)}: ${formatRate(apy)} a year`}>
-            <div className="bar-label">
-              <span>
-                {terms.length > 1 ? `Fixed for ${formatSpan(expiry)}` : 'Fixed rate'}, until {formatDate(expiry)}
-              </span>
-              <span className="num">{formatRate(apy)}</span>
-            </div>
-            <div className="bar-track">
-              <div className={yt === market.yt ? 'bar-fill fixed' : 'bar-fill fixed other'} style={{ width: width(apy) }} />
-            </div>
+        <div className="bar-row" title={`Fixed rate until ${due}: ${formatRate(fixed)} a year`}>
+          <div className="bar-label">
+            <span>Fixed rate, until {due}</span>
+            <span className="num">{formatRate(fixed)}</span>
           </div>
-        ))}
+          <div className="bar-track">
+            <div className="bar-fill fixed" style={{ width: width(fixed) }} />
+          </div>
+        </div>
         <div className="bar-row" title={pace === null ? 'xSTRK yield over the last month: not loaded' : `xSTRK yield${on} over the last month: ${formatRate(pace)} a year`}>
           <div className="bar-label">
             <span>xSTRK yield{on}, last month</span>

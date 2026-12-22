@@ -5,7 +5,6 @@ import { EXPLORER_URL, FAUCET_URL, MARKETS, NETWORK_NAME, PRIVATE_WALLET_API, SI
 import { Calculator } from './Calculator';
 import type { Activity } from './History';
 import { Market } from './Market';
-import { MarketPicker } from './Markets';
 import { MoveNotice, useRetired } from './Move';
 import { Portfolio } from './Portfolio';
 import type { Added } from './Private';
@@ -133,7 +132,7 @@ export function App() {
   /** The large view of a private transaction. Closing it leaves the small one. */
   const [large, setLarge] = useState(true);
 
-  // Shared by the Lock form, the picker and the calculator. The form does not wait for the others to follow.
+  // Shared by the Lock form, the list of maturities and the calculator. The form does not wait for the others to follow.
   const [typed, setTypedNow] = useState(0n);
   const setTyped = useCallback((strk: bigint) => startTransition(() => setTypedNow(strk)), []);
   const [sent, setSent] = useState<bigint | null>(null);
@@ -825,11 +824,6 @@ export function App() {
         </div>
       ) : (
         <main className="grid" data-view={view}>
-          {markets.length > 1 && (
-            <div className="area in-lock in-market area-picker">
-              <MarketPicker markets={markets} figures={figures} current={shared.market} choose={pick} amount={typed} />
-            </div>
-          )}
           <div className="area in-lock area-identity">
             <Identity
               mode={mode}
@@ -845,7 +839,7 @@ export function App() {
             />
           </div>
           <div className="area in-lock area-action">
-            <ActionPanel {...shared} tab={tab} setTab={setTab} sub={sub} visit={visit} />
+            <ActionPanel {...shared} every={every} choose={pick} tab={tab} setTab={setTab} sub={sub} visit={visit} />
           </div>
           <div className="area in-lock area-calc">
             <Calculator {...shared} every={every} choose={pick} />
@@ -854,7 +848,7 @@ export function App() {
             <Portfolio key={`${mode}:${holder ?? ''}`} {...shared} every={every} retired={retired.worth} open={openAction} activity={activity} />
           </div>
           <div className="area in-market area-market">
-            <Market {...shared} every={every} unopened={unopened} opened={setPicked} />
+            <Market {...shared} every={every} choose={pick} unopened={unopened} opened={setPicked} />
           </div>
           {loadError && (
             <p className="problem area-note">

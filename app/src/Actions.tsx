@@ -58,6 +58,7 @@ import {
   toInputText,
 } from './lib/units';
 import { TakeOffer } from './Offers';
+import { MaturityButton, type Choice } from './Markets';
 import { PrivateStart, type Added } from './Private';
 import { IconArrowDown, IconChevron, PairMark, Sheet, TokenMark, glide, type TokenKind } from './ui';
 
@@ -110,7 +111,7 @@ export type ActionProps = {
   elsewhere: string | null;
   /** Opens the notes on what private mode hides. */
   explainPrivacy: () => void;
-  /** STRK typed in the Lock form. The picker and the calculator follow it. */
+  /** STRK typed in the Lock form. The list of maturities and the calculator follow it. */
   typed: bigint;
   setTyped: (strk: bigint) => void;
   /** An amount the calculator sent to the Lock form, in STRK, until the form has taken it. */
@@ -132,7 +133,7 @@ const now = () => Math.floor(Date.now() / 1000);
 export const earnsNothing = (p: { pace: number | null; elsewhere: string | null }) => p.pace === 0 && p.elsewhere !== null;
 
 export function ActionPanel(
-  props: ActionProps & { tab: ActionTab; setTab: (tab: ActionTab) => void; sub: ActionSub | null; visit: number },
+  props: ActionProps & Choice & { tab: ActionTab; setTab: (tab: ActionTab) => void; sub: ActionSub | null; visit: number },
 ) {
   const { tab, setTab, sub, visit, ...rest } = props;
   const tabs: { id: ActionTab; label: string }[] = [
@@ -382,14 +383,14 @@ function RateParts({ quote }: { quote: LockQuote }) {
   );
 }
 
-function LockForm(p: ActionProps) {
+function LockForm(p: ActionProps & Choice) {
   const { market, state, mode, pool } = p;
   const spend = useSpend(p);
   const { fill, put, strkValue } = spend;
   const live = pool !== null;
   const at = now();
 
-  // The picker and the calculator show what this amount locks elsewhere, until the form is left.
+  // The list of maturities and the calculator show what this amount locks, until the form is left.
   useEffect(() => p.setTyped(strkValue), [strkValue]);
   useEffect(() => () => p.setTyped(0n), []);
   useEffect(() => {
@@ -479,9 +480,7 @@ function LockForm(p: ActionProps) {
           <span>Due on {formatDate(market.expiry)}</span>
           {!live && <span className="tag">Simulated</span>}
         </div>
-        <div className="quote">
-          {formatRounded(due, digits)} <span className="unit">STRK</span>
-        </div>
+        <Quote text={formatRounded(due, digits)} unit="STRK" side={<MaturityButton {...p} about="lock" />} />
         <div className="box-line">
           <span>{live ? `${formatRounded(due, digits)} PT, 1 STRK each at maturity` : `${formatRounded(pySplit, 2)} PT and ${formatRounded(pySplit, 2)} YT`}</span>
         </div>
@@ -578,7 +577,7 @@ function simulatedDue(py: bigint, expiry: number, feeRate: bigint): bigint {
 
 /* Trade YT */
 
-function TradeForm(p: ActionProps & { pool: PoolState; initial: ActionSub | null }) {
+function TradeForm(p: ActionProps & Choice & { pool: PoolState; initial: ActionSub | null }) {
   const [side, setSide] = useState<'buy' | 'sell'>(p.initial === 'sell' ? 'sell' : 'buy');
   return (
     <>
@@ -594,7 +593,7 @@ function TradeForm(p: ActionProps & { pool: PoolState; initial: ActionSub | null
   );
 }
 
-function BuyYt(p: ActionProps & { pool: PoolState }) {
+function BuyYt(p: ActionProps & Choice & { pool: PoolState }) {
   const { market, state, pool } = p;
   const spend = useSpend(p);
   const fill = useMemo(() => {
@@ -660,9 +659,7 @@ function BuyYt(p: ActionProps & { pool: PoolState }) {
         <div className="box-line">
           <span>You get</span>
         </div>
-        <div className="quote">
-          {formatRounded(quote ?? 0n, 2)} <span className="unit">YT</span>
-        </div>
+        <Quote text={formatRounded(quote ?? 0n, 2)} unit="YT" side={<MaturityButton {...p} about="pool" />} />
         <div className="box-line">
           <span>The xSTRK yield on {formatRounded(quote ?? 0n, 2)} STRK until {formatDate(market.expiry)}</span>
         </div>
@@ -688,7 +685,7 @@ function BuyYt(p: ActionProps & { pool: PoolState }) {
   );
 }
 
-function SellYt(p: ActionProps & { pool: PoolState }) {
+function SellYt(p: ActionProps & Choice & { pool: PoolState }) {
   const { market, state, pool, mode } = p;
   const [text, setText] = useState('');
   const [keep, setKeep] = useState(false);
@@ -727,7 +724,7 @@ function SellYt(p: ActionProps & { pool: PoolState }) {
         text={text}
         setText={setText}
         side={heldSide(p, 'Held', yt, setText)}
-        token={<StaticToken kind="yt" label="YT" />}
+        token={<MaturityButton {...p} about="yt" token="yt" />}
       />
       <Joint />
       <QuoteBox label="You get" amount={out ?? 0n} unit="xSTRK" note={`Worth ${formatRounded(((out ?? 0n) * state.rate) / ONE, 2)} STRK today`} />
@@ -781,7 +778,7 @@ export function heldSide(p: ActionProps, word: string, held: bigint | undefined,
 
 /* Exit: sell PT to the pool, or redeem */
 
-function ExitForm(p: ActionProps & { initial: ActionSub | null }) {
+function ExitForm(p: ActionProps & Choice & { initial: ActionSub | null }) {
   const canSell = p.pool !== null && !p.state.expired;
   const [way, setWay] = useState<'sell' | 'redeem'>(p.initial === 'redeem' ? 'redeem' : 'sell');
   if (!canSell) return <RedeemForm {...p} />;
@@ -800,7 +797,7 @@ function ExitForm(p: ActionProps & { initial: ActionSub | null }) {
   );
 }
 
-function SellPt(p: ActionProps & { pool: PoolState }) {
+function SellPt(p: ActionProps & Choice & { pool: PoolState }) {
   const { market, state, pool, mode } = p;
   const [text, setText] = useState('');
   const [keep, setKeep] = useState(false);
@@ -838,7 +835,7 @@ function SellPt(p: ActionProps & { pool: PoolState }) {
         text={text}
         setText={setText}
         side={heldSide(p, 'Held', pt, setText)}
-        token={<StaticToken kind="pt" label="PT" />}
+        token={<MaturityButton {...p} about="pt" token="pt" />}
       />
       <Joint />
       <QuoteBox label="You get" amount={out ?? 0n} unit="xSTRK" note={`Worth ${formatRounded(((out ?? 0n) * state.rate) / ONE, 2)} STRK today`} />
@@ -854,7 +851,7 @@ function SellPt(p: ActionProps & { pool: PoolState }) {
   );
 }
 
-function RedeemForm(p: ActionProps) {
+function RedeemForm(p: ActionProps & Choice) {
   const { market, state, mode } = p;
   const [text, setText] = useState('');
   const [keep, setKeep] = useState(false);
@@ -890,7 +887,7 @@ function RedeemForm(p: ActionProps) {
         text={text}
         setText={setText}
         side={heldSide(p, 'Available', max, setText)}
-        token={state.expired ? <StaticToken kind="pt" label="PT" /> : <StaticToken pair label="PT + YT" />}
+        token={<MaturityButton {...p} about={state.expired ? 'pt' : 'pair'} token={state.expired ? 'pt' : 'pair'} />}
       />
       <Joint />
       <QuoteBox label="You get" amount={out} unit="xSTRK" note={`Worth ${formatRounded((out * state.rate) / ONE, 2)} STRK today`} />
@@ -904,7 +901,7 @@ function RedeemForm(p: ActionProps) {
   );
 }
 
-function ClaimForm(p: ActionProps) {
+function ClaimForm(p: ActionProps & Choice) {
   const { market, state, mode } = p;
   const [keep, setKeep] = useState(false);
   const claimable = p.held?.claimable ?? 0n;
@@ -928,6 +925,7 @@ function ClaimForm(p: ActionProps) {
         digits={4}
         unit="xSTRK"
         note={p.user && !p.held ? 'Reading your balance…' : `Worth ${formatRounded((claimable * state.rate) / ONE, 4)} STRK today`}
+        side={<MaturityButton {...p} about="claim" />}
         first
       />
       {mode === 'private' && <KeepChoice keep={keep} setKeep={setKeep} />}
@@ -991,15 +989,26 @@ export function NumberField(props: { label: string; text: string; setText: (text
   );
 }
 
-export function QuoteBox(props: { label: string; amount: bigint; unit: string; note: string; digits?: number; first?: boolean }) {
+/** The figure in a box, with the button that decides it. A long one is set smaller to leave the button its room. */
+function Quote({ text, unit, side }: { text: string; unit: string; side?: ReactNode }) {
+  const long = side && text.length > 8;
+  return (
+    <div className="quote-line">
+      <div className={long ? 'quote long' : 'quote'}>
+        {text} <span className="unit">{unit}</span>
+      </div>
+      {side}
+    </div>
+  );
+}
+
+export function QuoteBox(props: { label: string; amount: bigint; unit: string; note: string; digits?: number; first?: boolean; side?: ReactNode }) {
   return (
     <div className={props.first ? 'box quiet first' : 'box quiet'}>
       <div className="box-line">
         <span>{props.label}</span>
       </div>
-      <div className="quote">
-        {formatRounded(props.amount, props.digits ?? 4)} <span className="unit">{props.unit}</span>
-      </div>
+      <Quote text={formatRounded(props.amount, props.digits ?? 4)} unit={props.unit} side={props.side} />
       <div className="box-line">
         <span>{props.note}</span>
       </div>
