@@ -37,6 +37,16 @@ export const CHAIN_ID = '0x534e5f5345504f4c4941';
 export const RPC_URL: string =
   import.meta.env.VITE_STARKNET_RPC_URL || 'https://starknet-sepolia-rpc.publicnode.com';
 export const EXPLORER_URL = 'https://sepolia.voyager.online';
+/**
+ * xSTRK earns nothing on a testnet, so its chart and yield are read from the network where it is
+ * staked. Set to null on mainnet, where the app's own xSTRK is the one that earns.
+ */
+export const RATE_SOURCE: { name: string; rpc: string; xstrk: string } | null = {
+  name: 'mainnet',
+  rpc: 'https://starknet-rpc.publicnode.com',
+  xstrk: '0x028d709c875c0ceac3dce7065bec5328186dc89fe254527084d1689910954b0a',
+};
+
 /** Where testers get free STRK. Leave empty on mainnet. */
 export const FAUCET_URL = 'https://faucet.starknet.io';
 
@@ -44,8 +54,8 @@ export const FAUCET_URL = 'https://faucet.starknet.io';
 export const FEE_RESERVE = 10n ** 18n;
 
 /**
- * Fixed rate shown by "Lock this rate" while no pool is set, labelled as simulated.
- * 6.5% is the approximate xSTRK APY from the research.
+ * Fixed rate shown by "Lock this rate" while no pool is set, labelled as simulated, and the xSTRK
+ * yield assumed until the real one loads. 6.5% is close to what xSTRK earns on mainnet.
  */
 export const SIMULATED_APY = 0.065;
 

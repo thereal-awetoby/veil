@@ -1,6 +1,6 @@
 import { walletV6, type Call, type STRK20_ACTION, type STRK20_COLLECT_POLICY } from 'starknet';
 import { ANONYMIZER_ADDRESS, DAPP_NAME, PRIVATE_WALLET_API } from '../config';
-import { balanceCall, provider, splitCalls, toAddress, type Market } from './chain';
+import { balanceCall, read, splitCalls, toAddress, type Market } from './chain';
 import type { Account, Wallet } from './wallet';
 
 /**
@@ -32,11 +32,7 @@ export async function resolveShadow(account: Account): Promise<Shadow> {
   const partial = await account.strk20ShadowAccountCommitment(DAPP_NAME);
   // get_shadow_accounts(partial_commitment, start_nonce, end_nonce, until_undeployed)
   // returns [count, (nonce, address, is_deployed) per nonce].
-  const result = await provider.callContract({
-    contractAddress: ANONYMIZER_ADDRESS,
-    entrypoint: 'get_shadow_accounts',
-    calldata: [partial, NONCE, '0x1', '0x0'],
-  });
+  const result = await read(ANONYMIZER_ADDRESS, 'get_shadow_accounts', [partial, NONCE, '0x1', '0x0']);
   if (result.length < 4 || BigInt(result[0]) !== 1n) throw new Error('The wallet did not return a shadow account.');
   return { address: toAddress(result[2]) };
 }

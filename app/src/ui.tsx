@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { Component, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { APP_NAME } from './config';
 
@@ -142,37 +142,47 @@ export function PairMark({ size = 32 }: { size?: number }) {
  * top of the app, because a frosted pane around it would hold a fixed overlay inside the pane.
  */
 export function Sheet(props: { title: string; onClose: () => void; children: ReactNode }) {
-  const ref = useRef<HTMLDivElement>(null);
+  const scrim = useRef<HTMLDivElement>(null);
+  const sheet = useRef<HTMLDivElement>(null);
   const { onClose } = props;
   // Read through a ref, so the effect runs once: a refresh behind the sheet must not move the
   // focus out of the field being typed in, which closes the keyboard on a phone.
   const close = useRef(onClose);
   close.current = onClose;
+  // A press that starts in the sheet, such as selecting text, must not close it by ending outside.
+  const pressedOutside = useRef(false);
 
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
-    ref.current?.focus();
+    // Nothing behind the sheet can be reached until it closes. Messages stay in reach above it.
+    const behind = [...(scrim.current?.parentElement?.children ?? [])].filter(
+      (el): el is HTMLElement => el instanceof HTMLElement && el !== scrim.current && !el.inert && !el.classList.contains('toast'),
+    );
+    for (const el of behind) el.inert = true;
+    sheet.current?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close.current();
+      if (e.key === 'Escape' && !scrim.current?.inert) close.current();
     };
     window.addEventListener('keydown', onKey);
     return () => {
       window.removeEventListener('keydown', onKey);
-      previous?.focus();
+      for (const el of behind) el.inert = false;
+      previous?.focus({ preventScroll: true });
     };
   }, []);
 
   return createPortal(
-    <div className="scrim" onClick={onClose}>
-      <div
-        className="sheet"
-        role="dialog"
-        aria-modal="true"
-        aria-label={props.title}
-        tabIndex={-1}
-        ref={ref}
-        onClick={(e) => e.stopPropagation()}
-      >
+    <div
+      className="scrim"
+      ref={scrim}
+      onPointerDown={(e) => {
+        pressedOutside.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (e.target === e.currentTarget && pressedOutside.current) onClose();
+      }}
+    >
+      <div className="sheet" role="dialog" aria-modal="true" aria-label={props.title} tabIndex={-1} ref={sheet}>
         <div className="sheet-head">
           <h2>{props.title}</h2>
           <button type="button" className="icon-button" onClick={onClose} aria-label="Close">
@@ -186,11 +196,63 @@ export function Sheet(props: { title: string; onClose: () => void; children: Rea
   );
 }
 
-export async function copyText(text: string): Promise<boolean> {
+/** How the page moves when it scrolls for you: at once for people who asked for less motion. */
+export const glide = (): ScrollBehavior =>
+  window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
+
+/** Copies `text`. Wallet browsers can refuse the clipboard, so the older way is tried as well. */
+async function copyText(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);
     return true;
   } catch {
-    return false;
+    const before = document.activeElement as HTMLElement | null;
+    const field = document.createElement('textarea');
+    field.value = text;
+    field.readOnly = true;
+    field.style.cssText = 'position:fixed;top:0;opacity:0';
+    (document.querySelector('.sheet') ?? document.body).append(field);
+    field.select();
+    const ok = document.execCommand('copy');
+    field.remove();
+    before?.focus();
+    return ok;
+  }
+}
+
+export function CopyButton({ text, label, done }: { text: string; label: string; done: string }) {
+  const [state, setState] = useState<'copied' | 'refused' | null>(null);
+  useEffect(() => {
+    if (state === null) return;
+    const id = window.setTimeout(() => setState(null), 2500);
+    return () => window.clearTimeout(id);
+  }, [state]);
+  return (
+    <button type="button" className="pill" onClick={() => void copyText(text).then((ok) => setState(ok ? 'copied' : 'refused'))}>
+      <IconCopy size={16} /> <span aria-live="polite">{state === 'copied' ? done : state === 'refused' ? 'Copying is blocked' : label}</span>
+    </button>
+  );
+}
+
+/** Keeps a message and a way back on screen if the app itself fails, instead of a blank page. */
+export class Guard extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div className="app">
+        <div className="empty stopped">
+          <p>Something on this page stopped working. Reload to carry on. Transactions you already sent are not affected.</p>
+          <button type="button" className="primary compact" onClick={() => window.location.reload()}>
+            Reload
+          </button>
+        </div>
+      </div>
+    );
   }
 }

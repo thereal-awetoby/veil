@@ -1,26 +1,55 @@
 /** 1.0 with 18 decimals. STRK, xSTRK, SY, PT and YT all use 18 decimals. */
 export const ONE = 10n ** 18n;
 
-/** Parses a typed amount into 18-decimal units. Null if it is not a valid amount. */
+/** 1,000 and 1,015.37, or anything with two commas or more. */
+const COMMA_GROUPS = /^[1-9]\d{0,2}(,\d{3})+(\.\d*)?$|^\d+(,\d+){2,}(\.\d*)?$/;
+/** 1.234,56 and 1.000.000. */
+const POINT_GROUPS = /^[1-9]\d{0,2}((\.\d{3})+,\d+|(\.\d{3}){2,})$/;
+
+/**
+ * Tidies what was typed or pasted into a number field, so the field always shows the number it is
+ * read as: a pasted 1,000 is a thousand, and a comma from a keyboard without a point is a point.
+ * Null when it is not a number, and the field keeps what it had.
+ */
+export function cleanAmount(text: string): string | null {
+  let s = text.replace(/[\s$€£₦]/g, '').replace(/[a-z%]+$/i, '');
+  if (COMMA_GROUPS.test(s)) s = s.replaceAll(',', '');
+  else if (POINT_GROUPS.test(s)) s = s.replaceAll('.', '');
+  s = s.replace(',', '.');
+  if (!/^\d*\.?\d*$/.test(s)) return null;
+  const [whole, frac] = s.replace(/^0+(?=\d)/, '').split('.');
+  if (whole.length > 12) return null;
+  return frac === undefined ? whole : `${whole}.${frac.slice(0, 18)}`;
+}
+
+/** Parses a tidied amount into 18-decimal units. Null if there is no number yet. */
 export function parseUnits(text: string): bigint | null {
-  const s = text.trim().replace(',', '.');
-  if (s === '' || s === '.' || !/^\d*\.?\d*$/.test(s)) return null;
-  const [whole, frac = ''] = s.split('.');
-  if (frac.length > 18) return null;
+  if (!/\d/.test(text) || !/^\d*\.?\d{0,18}$/.test(text)) return null;
+  const [whole, frac = ''] = text.split('.');
   return BigInt(whole || '0') * ONE + BigInt(frac.padEnd(18, '0'));
 }
 
+/** Contract rounding can leave a balance a few wei short of a whole amount. Shown as whole. */
+const ROUNDING = 10n ** 6n;
+
 /** Formats 18-decimal units, rounded down to `digits` decimals. */
 export function formatUnits(value: bigint, digits = 4): string {
-  const whole = (value / ONE).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  const v = value + ROUNDING;
+  const whole = (v / ONE).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
   if (digits === 0) return whole;
-  const frac = (value % ONE).toString().padStart(18, '0').slice(0, digits);
+  const frac = (v % ONE).toString().padStart(18, '0').slice(0, digits);
   return `${whole}.${frac}`;
 }
 
 /** Like formatUnits, but rounded to the nearest last digit. For quotes, where 1 wei of rounding would show as 99.99. */
 export function formatRounded(value: bigint, digits = 2): string {
   return formatUnits(value + 10n ** BigInt(18 - digits) / 2n, digits);
+}
+
+/** Like formatRounded, for sums that can be tiny but not nothing: "under 0.01". */
+export function formatSmall(value: bigint, digits = 2): string {
+  const step = 10n ** BigInt(18 - digits);
+  return value > 0n && value < step ? `under ${formatUnits(step, digits)}` : formatRounded(value, digits);
 }
 
 /** An amount to suggest: rounded down to whole tokens from 10 up, and to two decimals below that. */
@@ -37,9 +66,9 @@ export function toInputText(value: bigint): string {
   return frac ? `${value / ONE}.${frac}` : (value / ONE).toString();
 }
 
-/** 18-decimal rate as a percent, e.g. 5e16 -> "5%". */
+/** 18-decimal rate as a percent, to the nearest hundredth, e.g. 5e16 -> "5%". */
 export function formatPercent(rate: bigint): string {
-  return `${Number((rate * 10000n) / ONE) / 100}%`;
+  return `${Number((rate * 10000n + ONE / 2n) / ONE) / 100}%`;
 }
 
 export function formatDate(unixSeconds: number): string {
@@ -77,5 +106,12 @@ export function toFloat(value: bigint): number {
 
 /** A fraction as a percent with two decimals, e.g. 0.065 -> "6.50%". */
 export function formatRate(fraction: number): string {
-  return `${(fraction * 100).toFixed(2)}%`;
+  if (fraction >= 10) return 'over 1,000%';
+  const percent = (fraction * 100).toFixed(2);
+  return `${percent === '-0.00' ? '0.00' : percent}%`;
+}
+
+/** A float with two decimals and thousands separators, for estimates. */
+export function formatFloat(value: number): string {
+  return value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }

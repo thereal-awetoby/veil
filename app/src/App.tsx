@@ -6,22 +6,22 @@ import { Market } from './Market';
 import { MoveNotice } from './Move';
 import { Portfolio, type Activity } from './Portfolio';
 import { impliedApy, type PoolState } from './lib/amm';
-import { boardEnabled, loadOffers, type Offer } from './lib/board';
+import { boardEnabled, loadOffers, worthShowing, type Offer } from './lib/board';
 import {
   Reverted,
   loadBalances,
   loadMarket,
   loadMarketState,
+  loadMonth,
   loadPoolState,
-  loadRateHistory,
-  rateGrowth,
   toAddress,
   waitForTx,
   type Balances,
   type Market as MarketInfo,
   type MarketState,
-  type RatePoint,
+  type Month,
 } from './lib/chain';
+import { CANCELLED, Stop, answered, errorText } from './lib/errors';
 import { readPrivateBalances, resolveShadow, supportsPrivate, type Shadow } from './lib/private';
 import { formatDate, formatRate, formatUnits, shortAddress } from './lib/units';
 import {
@@ -41,7 +41,7 @@ import {
   type Account,
   type Wallet,
 } from './lib/wallet';
-import { IconChart, IconClose, IconCopy, IconEye, IconLock, IconOut, IconStack, IconVeil, Logo, Sheet, copyText } from './ui';
+import { CopyButton, IconChart, IconClose, IconEye, IconLock, IconOut, IconStack, IconVeil, Logo, Sheet, glide } from './ui';
 
 type View = 'lock' | 'portfolio' | 'market';
 const VIEWS: { id: View; label: string; Icon: typeof IconLock }[] = [
@@ -50,8 +50,18 @@ const VIEWS: { id: View; label: string; Icon: typeof IconLock }[] = [
   { id: 'market', label: 'Market', Icon: IconChart },
 ];
 
+/** How long the forms wait for the network before they are free again. */
+const SLOW_AFTER = 120_000;
+
 /** A transaction in flight: waiting on the wallet (which builds the proof in private mode), then the network. */
-type Flow = { label: string; mode: Mode; stage: 'wallet' | 'network'; started: number };
+type Flow = {
+  label: string;
+  mode: Mode;
+  stage: 'wallet' | 'network';
+  started: number;
+  /** Stops waiting for the wallet and frees the forms. */
+  drop: () => void;
+};
 type Status = { text: string; tone: 'info' | 'ok' | 'error'; hash?: string; flow?: Flow };
 type Dialog = 'wallets' | 'account' | 'no-private' | 'about' | 'privacy' | null;
 
@@ -68,15 +78,17 @@ export function App() {
   const [market, setMarket] = useState<MarketInfo | null>(null);
   const [state, setState] = useState<MarketState | null>(null);
   const [pool, setPool] = useState<PoolState | null>(null);
-  const [offers, setOffers] = useState<Offer[]>([]);
-  const [balances, setBalances] = useState<Balances | null>(null);
+  const [offers, setOffers] = useState<Offer[] | null>(null);
+  /** Balances by address, so one account's never show under another. */
+  const [balances, setBalances] = useState<Record<string, Balances>>({});
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [month, setMonth] = useState<RatePoint[] | 'failed' | null>(null);
+  /** Goes up to read the contracts' addresses, and the last month of the rate, once more. */
+  const [tries, setTries] = useState({ market: 0, month: 0 });
+  const [month, setMonth] = useState<Month | 'failed' | null>(null);
 
   const [mode, setMode] = useState<Mode>('public');
   const [privateApi, setPrivateApi] = useState<boolean | null>(null);
   const [shadow, setShadow] = useState<Shadow | null>(null);
-  const [shadowBalances, setShadowBalances] = useState<Balances | null>(null);
   const [resolving, setResolving] = useState(false);
   const [privateBalances, setPrivateBalances] = useState<PrivateBalances | null>(null);
   const [readingPrivate, setReadingPrivate] = useState(false);
@@ -91,105 +103,164 @@ export function App() {
   const [activity, setActivity] = useState<Activity[]>([]);
   const nextId = useRef(1);
 
-  // Confirmations clear themselves; errors and pending notes stay until dismissed.
+  // Confirmations and cancellations clear themselves; errors and pending notes stay until dismissed.
   useEffect(() => {
-    if (status?.tone !== 'ok') return;
+    if (status?.tone !== 'ok' && status?.text !== CANCELLED) return;
     const id = window.setTimeout(() => setStatus((s) => (s === status ? null : s)), 6000);
     return () => window.clearTimeout(id);
   }, [status]);
 
   const user = account?.address ?? null;
   const holder = mode === 'private' ? (shadow?.address ?? null) : user;
-  const held = mode === 'private' ? shadowBalances : balances;
+  const held = holder ? (balances[holder] ?? null) : null;
 
   useEffect(() => walletStore.subscribe((next) => setWallets([...next])), []);
 
+  // The contracts' addresses. Nothing can show without them, so a failed read is tried again.
   useEffect(() => {
-    if (!YT_ADDRESS) return;
-    loadMarket()
-      .then(setMarket)
-      .catch((e: unknown) => setLoadError(errorText(e)));
-  }, []);
+    if (!YT_ADDRESS || market) return;
+    let live = true;
+    let timer = 0;
+    loadMarket().then(
+      (found) => {
+        if (live) setMarket(found);
+      },
+      (e: unknown) => {
+        if (!live) return;
+        setLoadError(errorText(e));
+        timer = window.setTimeout(() => setTries((t) => ({ ...t, market: t.market + 1 })), 10_000);
+      },
+    );
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+    };
+  }, [market, tries.market]);
 
   // A month of the xSTRK rate: the Market chart, the floating yield and the calculator all use it.
   useEffect(() => {
     if (!market) return;
     let live = true;
-    loadRateHistory(market.xstrk, 30)
-      .then((points) => (points.length >= 2 ? points : ('failed' as const)))
-      .catch(() => 'failed' as const)
-      .then((loaded) => {
+    let timer = 0;
+    loadMonth(market.xstrk).then(
+      (loaded) => {
         if (live) setMonth(loaded);
-      });
+      },
+      () => {
+        if (!live) return;
+        setMonth('failed');
+        timer = window.setTimeout(() => setTries((t) => ({ ...t, month: t.month + 1 })), 30_000);
+      },
+    );
     return () => {
       live = false;
+      window.clearTimeout(timer);
     };
-  }, [market]);
-  const pace = Array.isArray(month) ? (rateGrowth(month)?.yearly ?? null) : null;
+  }, [market, tries.month]);
+  const lastMonth = month === 'failed' ? null : month;
 
   // Only the acting address is polled, so the node is not asked about both together every 30 seconds.
-  const shadowAddress = shadow?.address ?? null;
+  const reads = useRef({ started: 0, shown: 0, offers: 0 });
   const refresh = useCallback(async () => {
     if (!market) return;
+    const turn = ++reads.current.started;
+    if (boardEnabled()) {
+      // Offers are an extra: nothing waits for them, and when they cannot be read the last ones stay.
+      loadOffers().then(
+        (found) => {
+          if (turn < reads.current.offers) return;
+          reads.current.offers = turn;
+          setOffers(found);
+        },
+        () => undefined,
+      );
+    }
     try {
-      const [nextState, nextPool, nextOffers, nextBalances, nextShadow] = await Promise.all([
+      const [nextState, nextPool, nextHeld] = await Promise.all([
         loadMarketState(market),
         market.pool ? loadPoolState(market.pool) : Promise.resolve(null),
-        boardEnabled() ? loadOffers() : Promise.resolve([]),
-        user && mode === 'public' ? loadBalances(market, user) : Promise.resolve(undefined),
-        shadowAddress && mode === 'private' ? loadBalances(market, shadowAddress) : Promise.resolve(undefined),
+        holder ? loadBalances(market, holder) : Promise.resolve(null),
       ]);
+      // An older read that took longer must not undo a newer one.
+      if (turn < reads.current.shown) return;
+      reads.current.shown = turn;
       setState(nextState);
       // An empty pool cannot quote; treat it as not set up.
       setPool(nextPool && nextPool.totalLp > 0n ? nextPool : null);
-      setOffers(nextOffers);
-      if (nextBalances) setBalances(nextBalances);
-      if (nextShadow) setShadowBalances(nextShadow);
+      if (holder && nextHeld) setBalances((all) => ({ ...all, [holder]: nextHeld }));
       setLoadError(null);
     } catch (e) {
-      setLoadError(errorText(e));
+      if (turn >= reads.current.shown) setLoadError(errorText(e));
     }
-  }, [market, user, shadowAddress, mode]);
+  }, [market, holder]);
+  const latestRefresh = useRef(refresh);
+  latestRefresh.current = refresh;
+
+  // After a failed read the figures are old, so the next try comes sooner than the usual 30 seconds.
+  useEffect(() => {
+    if (!loadError || !market) return;
+    const id = window.setTimeout(() => void latestRefresh.current(), 8000);
+    return () => window.clearTimeout(id);
+  }, [loadError, market]);
+
+  useEffect(() => void refresh(), [refresh]);
+
+  const again = useCallback(() => {
+    if (market) void refresh();
+    else setTries((t) => ({ ...t, market: t.market + 1 }));
+  }, [market, refresh]);
 
   useEffect(() => {
-    void refresh();
-    const id = window.setInterval(() => void refresh(), 30_000);
-    // Coming back from the wallet app or another tab: read again rather than wait for the next tick.
-    const back = () => {
-      if (document.visibilityState === 'visible') void refresh();
+    let last = 0;
+    const look = () => {
+      // Coming back from the wallet app fires several of these at once. One read is enough.
+      if (document.visibilityState !== 'visible' || Date.now() - last < 2000) return;
+      last = Date.now();
+      again();
     };
-    document.addEventListener('visibilitychange', back);
-    window.addEventListener('focus', back);
+    // Until the first read is in, that one keeps its own time: starting it over would only delay it.
+    const id = window.setInterval(() => market && look(), 30_000);
+    document.addEventListener('visibilitychange', look);
+    window.addEventListener('focus', look);
+    window.addEventListener('online', look);
     return () => {
       window.clearInterval(id);
-      document.removeEventListener('visibilitychange', back);
-      window.removeEventListener('focus', back);
+      document.removeEventListener('visibilitychange', look);
+      window.removeEventListener('focus', look);
+      window.removeEventListener('online', look);
     };
-  }, [refresh]);
+  }, [market, again]);
+
+  /** The request for the shadow account that is still wanted. Choosing Public drops it. */
+  const asking = useRef<object | null>(null);
 
   /** Private state belongs to one account on one network. */
   const forgetPrivate = useCallback(() => {
+    asking.current = null;
+    setResolving(false);
     setMode('public');
     setShadow(null);
-    setShadowBalances(null);
     setPrivateBalances(null);
   }, []);
 
   const clearWallet = useCallback(() => {
     setWallet(null);
     setAccount(null);
-    setBalances(null);
+    setBalances({});
     setPrivateApi(null);
+    setDialog((open) => (open === 'account' ? null : open));
     forgetPrivate();
   }, [forgetPrivate]);
 
   const attach = useCallback(async (w: Wallet, silent: boolean) => {
     try {
       const next = await connectWallet(w, silent);
+      // Before the account shows, so nothing can be sent on another network in between.
+      showChain(await walletChain(w));
       setWallet(w);
       setAccount(next);
-      await readChain(w);
-      setDialog(null);
+      setPrivateApi(null);
+      setDialog((open) => (open === 'wallets' ? null : open));
       rememberWallet(w.name);
       setPrivateApi(await supportsPrivate(w));
     } catch (e) {
@@ -273,6 +344,7 @@ export function App() {
     } catch {
       // Some wallets, like Braavos on phones, cannot switch for a page. The banner says what to do.
       setSwitchFailed(true);
+      toTop();
     }
   }
 
@@ -286,29 +358,37 @@ export function App() {
   }
 
   async function chooseMode(next: Mode) {
-    if (next === mode) return;
     if (next === 'public') {
+      if (resolving) setStatus(null);
+      asking.current = null;
+      setResolving(false);
       setMode('public');
       return;
     }
-    if (!account) return openConnect();
-    if (!privateApi) return setDialog('no-private');
-    if (!onChain) {
-      setStatus({ tone: 'error', text: `Switch your wallet to ${NETWORK_NAME} first.` });
-      return;
-    }
-    if (shadow) return setMode('private');
+    if (mode === 'private') return;
+    if (!account || !wallet) return openConnect();
+    const turn = {};
+    asking.current = turn;
+    const wanted = () => asking.current === turn;
     setResolving(true);
-    setStatus({ tone: 'info', text: 'Getting your shadow account from your wallet.' });
     try {
-      const found = await resolveShadow(account);
-      setShadow(found);
+      // Right after connecting, the wallet may still be saying what it supports.
+      const offered = privateApi ?? (await answered(supportsPrivate(wallet)));
+      if (!wanted()) return;
+      if (!offered) return setDialog('no-private');
+      if (!onChain) return setStatus({ tone: 'error', text: `Switch your wallet to ${NETWORK_NAME} first.` });
+      if (!shadow) {
+        setStatus({ tone: 'info', text: 'Getting your shadow account from your wallet.' });
+        const found = await answered(resolveShadow(account));
+        if (!wanted()) return;
+        setShadow(found);
+        setStatus(null);
+      }
       setMode('private');
-      setStatus(null);
     } catch (e) {
-      setStatus({ tone: 'error', text: errorText(e) });
+      if (wanted()) setStatus({ tone: 'error', text: errorText(e) });
     } finally {
-      setResolving(false);
+      if (wanted()) setResolving(false);
     }
   }
 
@@ -316,7 +396,7 @@ export function App() {
     if (!account || !market) return;
     setReadingPrivate(true);
     try {
-      const found = await readPrivateBalances(account, [market.strk, market.xstrk]);
+      const found = await answered(readPrivateBalances(account, [market.strk, market.xstrk]));
       setPrivateBalances({
         strk: found.get(toAddress(market.strk)) ?? 0n,
         xstrk: found.get(toAddress(market.xstrk)) ?? 0n,
@@ -328,59 +408,111 @@ export function App() {
     }
   }
 
-  const track = (id: number, change: Partial<Activity>) =>
-    setActivity((list) => list.map((a) => (a.id === id ? { ...a, ...change } : a)));
+  // The transaction the forms are waiting for. An older one that is still open no longer holds them.
+  const holding = useRef(0);
 
   const run: Run = async (label, build) => {
     if (!account) return false;
     const txMode = mode;
     const id = nextId.current++;
+    holding.current = id;
     setBusy(true);
-    const entry: Activity = { id, label, mode: txMode, status: 'signing' };
-    setActivity((list) => [entry, ...list].slice(0, 8));
-    const flow: Flow = { label, mode: txMode, stage: 'wallet', started: Date.now() };
+    const holds = () => holding.current === id;
+    const letGo = () => {
+      if (!holds()) return;
+      holding.current = 0;
+      setBusy(false);
+    };
+    const note = (change: Partial<Activity>) =>
+      setActivity((list) =>
+        list.some((a) => a.id === id)
+          ? list.map((a) => (a.id === id ? { ...a, ...change } : a))
+          : [{ id, label, mode: txMode, status: 'signing' as const, ...change }, ...list].slice(0, 8),
+      );
+    const forget = () => setActivity((list) => list.filter((a) => a.id !== id));
+    const drop = () => {
+      forget();
+      letGo();
+    };
+    note({});
+    const flow: Flow = { label, mode: txMode, stage: 'wallet', started: Date.now(), drop };
     setStatus({ tone: 'info', text: `${label}: confirm in your wallet.`, flow });
-    let hash: string | undefined;
+
+    let hash: string;
     try {
       const tx = await build();
+      if (!holds()) return false;
       const sent = tx.kind === 'private' ? await account.strk20InvokeTransaction(tx.actions) : await account.execute(tx.calls);
       hash = sent.transaction_hash;
-      track(id, { status: 'pending', hash });
-      setStatus({ tone: 'info', text: `${label} sent. Waiting for the network.`, hash, flow: { ...flow, stage: 'network' } });
-      await waitForTx(hash);
-      track(id, { status: 'confirmed' });
-      setStatus({ tone: 'ok', text: `${label} confirmed.`, hash });
-      // Private notes changed: hide the old figures until the wallet shares them again.
-      if (txMode === 'private') setPrivateBalances(null);
-      await refresh();
-      return true;
     } catch (e) {
+      // Closed while the wallet was still deciding: there is nobody left to tell.
+      if (!holds()) return false;
       const text = errorText(e);
-      if (!hash) {
-        if (text === CANCELLED) setActivity((list) => list.filter((a) => a.id !== id));
-        else track(id, { status: 'failed' });
-        setStatus({ tone: 'error', text });
-      } else if (e instanceof Reverted) {
-        track(id, { status: 'failed' });
-        setStatus({ tone: 'error', text: `${label} failed. ${text}`, hash });
-      } else {
-        setStatus({ tone: 'info', text: `${label} is still waiting for the network. Check it on Voyager.`, hash });
-      }
+      if (text === CANCELLED || e instanceof Stop) forget();
+      else note({ status: 'failed' });
+      setStatus({ tone: 'error', text });
+      letGo();
+      // The figures on screen were out of date.
+      if (e instanceof Stop) void latestRefresh.current();
       return false;
-    } finally {
-      setBusy(false);
     }
+
+    note({ status: 'pending', hash });
+    setStatus({ tone: 'info', text: `${label} sent. Waiting for the network.`, hash, flow: { ...flow, stage: 'network' } });
+    // Sent from here on: forms clear unless it is known to have failed, so it is not sent twice.
+    const landed = waitForTx(hash).then(
+      async () => {
+        note({ status: 'confirmed' });
+        setStatus({ tone: 'ok', text: `${label} confirmed.`, hash });
+        // Private notes changed: hide the old figures until the wallet shares them again.
+        if (txMode === 'private') setPrivateBalances(null);
+        await latestRefresh.current();
+        // Public nodes can run a block or two behind the one that confirmed it.
+        window.setTimeout(() => void latestRefresh.current(), 6000);
+        return true;
+      },
+      (e: unknown) => {
+        if (e instanceof Reverted) {
+          note({ status: 'failed' });
+          setStatus({ tone: 'error', text: `${label} failed. ${errorText(e)}`, hash });
+          return false;
+        }
+        setStatus({ tone: 'info', text: `${label} is still waiting for the network. Check it on Voyager.`, hash });
+        return true;
+      },
+    );
+    let timer = 0;
+    const slow = new Promise<true>((done) => {
+      timer = window.setTimeout(() => {
+        setStatus({ tone: 'info', text: `${label} is taking longer than usual. It will show here when it is confirmed.`, hash });
+        done(true);
+      }, SLOW_AFTER);
+    });
+    const ok = await Promise.race([landed, slow]);
+    window.clearTimeout(timer);
+    letGo();
+    return ok;
   };
+
+  function toTop(behavior = glide()) {
+    window.scrollTo({ top: 0, behavior });
+  }
+
+  /** Each section opens at its top. Tapping the one on screen scrolls back up to it. */
+  function show(next: View) {
+    setView(next);
+    toTop(next === view ? glide() : 'instant');
+  }
 
   function openAction(next: ActionTab, side: ActionSub | null = null) {
     setTab(next);
     setSub(side);
     setVisit((v) => v + 1);
     setView('lock');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    toTop();
   }
 
-  const canSign = !!user && onChain && !busy && !resolving;
+  const canSign = !!user && onChain && !busy;
   const shared =
     market && state
       ? {
@@ -395,15 +527,19 @@ export function App() {
           canSign,
           run,
           connect: openConnect,
+          onChain,
+          switchChain: () => void changeChain(),
           showPrivate: () => void showPrivate(),
           readingPrivate,
-          offers,
+          offers: offers?.filter((o) => worthShowing(o, holder ? toAddress(holder) : null)) ?? null,
           showOffers: () => {
             setView('market');
-            window.setTimeout(() => document.querySelector('.offers')?.scrollIntoView({ behavior: 'smooth' }), 50);
+            window.setTimeout(() => document.querySelector('.offers')?.scrollIntoView({ behavior: glide() }), 50);
           },
           month,
-          pace,
+          floating: lastMonth?.yearly ?? null,
+          pace: lastMonth?.here ?? null,
+          elsewhere: lastMonth?.elsewhere ?? null,
           explainPrivacy: () => setDialog('privacy'),
         }
       : null;
@@ -451,9 +587,7 @@ export function App() {
         <div className="banner">
           {switchFailed ? (
             <>
-              <span>
-                Your wallet can't switch from here. Switch it to {NETWORK_NAME} in the wallet, then come back.
-              </span>
+              <span>Your wallet did not switch. Change it to {NETWORK_NAME} in the wallet itself, then come back.</span>
               <button type="button" className="pill" onClick={() => void checkChain()}>
                 Check again
               </button>
@@ -474,7 +608,21 @@ export function App() {
       {!YT_ADDRESS ? (
         <p className="setup">Set YT_ADDRESS in src/config.ts to the deployed YT contract.</p>
       ) : !shared ? (
-        <p className="setup">{loadError ? `Could not read the market: ${loadError}` : 'Reading the market…'}</p>
+        <div className="setup" role="status">
+          <p>{loadError ? `Could not read the market. ${loadError}` : 'Reading the market…'}</p>
+          {loadError && (
+            <button
+              type="button"
+              className="pill"
+              onClick={() => {
+                setLoadError(null);
+                again();
+              }}
+            >
+              Try again
+            </button>
+          )}
+        </div>
       ) : (
         <main className="grid" data-view={view}>
           <div className="area in-lock area-identity">
@@ -496,12 +644,19 @@ export function App() {
             <Calculator {...shared} />
           </div>
           <div className="area in-portfolio area-portfolio">
-            <Portfolio {...shared} open={openAction} activity={activity} showMarket={() => setView('market')} />
+            <Portfolio {...shared} open={openAction} activity={activity} />
           </div>
           <div className="area in-market area-market">
             <Market {...shared} />
           </div>
-          {loadError && <p className="problem area-note">Could not refresh: {loadError}</p>}
+          {loadError && (
+            <p className="problem area-note">
+              Could not refresh. {loadError}{' '}
+              <button type="button" className="text-button" onClick={again}>
+                Try now
+              </button>
+            </p>
+          )}
         </main>
       )}
 
@@ -512,7 +667,7 @@ export function App() {
             type="button"
             className={view === id ? 'tabbar-item on' : 'tabbar-item'}
             aria-current={view === id ? 'page' : undefined}
-            onClick={() => setView(id)}
+            onClick={() => show(id)}
           >
             <Icon size={22} />
             <span>{label}</span>
@@ -521,7 +676,14 @@ export function App() {
       </nav>
 
       {status?.flow && (
-        <Progress flow={status.flow} hash={status.hash} onDismiss={() => setStatus(null)} />
+        <Progress
+          flow={status.flow}
+          hash={status.hash}
+          onDismiss={() => {
+            if (status.flow?.stage === 'wallet') status.flow.drop();
+            setStatus(null);
+          }}
+        />
       )}
       {status && !status.flow && (
         <div className={`toast ${status.tone}`} role="status">
@@ -651,7 +813,11 @@ function Identity(props: {
               </>
             ) : (
               <span>
-                {props.connected ? 'Nothing locked yet.' : `Connect a wallet to lock it${FAUCET_URL ? ' on testnet' : ''}.`}
+                {!props.connected
+                  ? `Connect a wallet to lock it${FAUCET_URL ? ' on testnet' : ''}.`
+                  : held
+                    ? 'Nothing locked yet.'
+                    : 'Reading your balance…'}
               </span>
             )}
           </div>
@@ -751,6 +917,9 @@ function Progress({ flow, hash, onDismiss }: { flow: Flow; hash?: string; onDism
           </div>
         )}
         {proving && seconds > 60 && <p className="progress-note">Still working. Proofs can take longer on a phone.</p>}
+        {flow.stage === 'wallet' && !proving && seconds > 30 && (
+          <p className="progress-note">Nothing in your wallet? Close this and try again.</p>
+        )}
         {hash && (
           <a className="icon-link" href={`${EXPLORER_URL}/tx/${hash}`} target="_blank" rel="noreferrer">
             Voyager <IconOut size={16} />
@@ -806,7 +975,6 @@ function About({ expiry, live }: { expiry: number | null; live: boolean }) {
 
 /** Shown when no wallet announced itself. On a phone, wallets are apps with their own browser. */
 function NoWallet() {
-  const [copied, setCopied] = useState(false);
   const phone = onPhone();
   return (
     <>
@@ -821,11 +989,7 @@ function NoWallet() {
             Open in Xverse
           </a>
         )}
-        {phone && (
-          <button type="button" className="pill" onClick={() => void copyText(window.location.href).then(setCopied)}>
-            <IconCopy size={16} /> {copied ? 'Link copied' : 'Copy link'}
-          </button>
-        )}
+        {phone && <CopyButton text={window.location.href} label="Copy link" done="Link copied" />}
         <button type="button" className="pill" onClick={rescanWallets}>
           Look again
         </button>
@@ -835,41 +999,15 @@ function NoWallet() {
 }
 
 function AccountDetails({ address }: { address: string }) {
-  const [copied, setCopied] = useState(false);
   return (
     <div className="account">
       <span className="account-address">{address}</span>
       <div className="account-actions">
-        <button
-          type="button"
-          className="pill"
-          onClick={() => void copyText(address).then((ok) => setCopied(ok))}
-        >
-          <IconCopy size={16} /> {copied ? 'Copied' : 'Copy'}
-        </button>
+        <CopyButton text={address} label="Copy" done="Copied" />
         <a className="pill" href={`${EXPLORER_URL}/contract/${address}`} target="_blank" rel="noreferrer">
           Voyager <IconOut size={16} />
         </a>
       </div>
     </div>
   );
-}
-
-const CANCELLED = 'Cancelled in the wallet.';
-
-const KNOWN_ERRORS: [RegExp, string][] = [
-  [/ZERO_BALANCE/, 'There was nothing to move to your private balance.'],
-  [/NEGATIVE_DIFF/, 'This step took xSTRK out of the shadow account, so nothing went back to your private balance.'],
-  [/INSUFFICIENT_BALANCE/, 'The shadow account does not hold enough for this.'],
-  [/Market: paused/, 'The pool is paused for now. Withdrawing liquidity still works.'],
-  [/(?:Market|Router|Board): slippage/, 'The price moved past your limit. Try again.'],
-];
-
-function errorText(e: unknown): string {
-  const text = e instanceof Error ? e.message : String(e);
-  if (/reject|refus|abort|cancel|denied/i.test(text)) return CANCELLED;
-  for (const [pattern, message] of KNOWN_ERRORS) if (pattern.test(text)) return message;
-  const reason = text.match(/'((?:SY|PT|YT|ERC20|Market|Router|Board): [^']+)'/);
-  if (reason) return `${reason[1]}.`;
-  return text.length > 200 ? `${text.slice(0, 200)}…` : text;
 }

@@ -1,7 +1,8 @@
-import { useMemo, useState, type ChangeEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode, type RefObject } from 'react';
 import type { Call, STRK20_ACTION } from 'starknet';
 import { FAUCET_URL, FEE_RESERVE, NETWORK_NAME, SIMULATED_APY, SLIPPAGE_BPS } from './config';
 import {
+  fairSy,
   impliedApy,
   less,
   lockedApy,
@@ -9,7 +10,10 @@ import {
   quoteBuyPt,
   quoteSellPt,
   quoteSellYt,
+  roomToBuyYt,
   roomToLock,
+  roomToSellPt,
+  roomToSellYt,
   smallLockApy,
   ytBreakEven,
   ytCost,
@@ -34,12 +38,14 @@ import {
   type Balances,
   type Market,
   type MarketState,
-  type RatePoint,
+  type Month,
 } from './lib/chain';
 import { fillCost, priceToApy, type Offer } from './lib/board';
+import { holdTo } from './lib/errors';
 import { lockFromPrivate, lockFromShadow, runInShadow, spendInShadow } from './lib/private';
 import {
   ONE,
+  cleanAmount,
   formatDate,
   formatPercent,
   formatRate,
@@ -50,7 +56,7 @@ import {
   toInputText,
 } from './lib/units';
 import { TakeOffer } from './Offers';
-import { IconArrowDown, IconChevron, PairMark, Sheet, TokenMark, type TokenKind } from './ui';
+import { IconArrowDown, IconChevron, PairMark, Sheet, TokenMark, glide, type TokenKind } from './ui';
 
 export type Mode = 'public' | 'private';
 export type ActionTab = 'lock' | 'trade' | 'redeem' | 'claim';
@@ -80,22 +86,32 @@ export type ActionProps = {
   canSign: boolean;
   run: Run;
   connect: () => void;
+  /** The wallet is on this app's network. */
+  onChain: boolean;
+  switchChain: () => void;
   /** Asks the wallet to share the private balance. */
   showPrivate: () => void;
   readingPrivate: boolean;
-  /** Open PT offers on the board, best rate first. */
-  offers: Offer[];
+  /** Open PT offers on the board, best rate first. Null until they are read. */
+  offers: Offer[] | null;
   /** Shows the offer board. */
   showOffers: () => void;
   /** The xSTRK rate over the last month, read once by the app. Null while it loads. */
-  month: RatePoint[] | 'failed' | null;
-  /** The xSTRK yield over the last month as a yearly rate. Null until it loads, or if it failed. */
+  month: Month | 'failed' | null;
+  /** What xSTRK earned over that month as a yearly rate. Null until it loads, or if it failed. */
+  floating: number | null;
+  /** The same on this network, which is what YT and liquidity here earn: nothing on a testnet. */
   pace: number | null;
+  /** The network `month` was read from when that is not this one. */
+  elsewhere: string | null;
   /** Opens the notes on what private mode hides. */
   explainPrivacy: () => void;
 };
 
 const now = () => Math.floor(Date.now() / 1000);
+
+/** Said wherever YT comes up on a testnet, where its yield stays at zero. */
+export const earnsNothing = (p: { pace: number | null; elsewhere: string | null }) => p.pace === 0 && p.elsewhere !== null;
 
 export function ActionPanel(
   props: ActionProps & { tab: ActionTab; setTab: (tab: ActionTab) => void; sub: ActionSub | null; visit: number },
@@ -131,6 +147,11 @@ export function ActionPanel(
   );
 }
 
+const TOO_LARGE = 'Too large for the pool right now.';
+const TOO_SMALL = 'Enter a larger amount.';
+/** Below this the contracts' rounding is a large part of the amount. */
+const DUST = 10n ** 12n;
+
 /* Where the money comes from */
 
 type Source = {
@@ -138,7 +159,7 @@ type Source = {
   token: string;
   symbol: 'STRK' | 'xSTRK';
   where: string;
-  /** Null when the private balance has not been shared. */
+  /** Null until it is read or, for the private balance, shared by the wallet. */
   balance: bigint | null;
   fromShadow: boolean;
 };
@@ -176,6 +197,13 @@ export function useSpend(p: ActionProps) {
   const sy = amount === null ? 0n : isStrk ? (amount * ONE) / p.state.rate : amount;
   const strkValue = amount === null ? 0n : isStrk ? amount : (amount * p.state.rate) / ONE;
   const over = p.user !== null && amount !== null && source.balance !== null && amount > source.balance;
+  // Spending every last STRK leaves none for the network fee. With under 1 STRK, Max is nothing at all.
+  const tight = isStrk && p.mode === 'public' && !over && amount !== null && max !== null && (max === 0n ? !!source.balance : amount > max);
+  const unread = p.mode === 'private' ? `${source.where} hidden` : 'Reading your balance…';
+  let problem: string | null = null;
+  if (over) problem = `More than your ${source.where.toLowerCase()} holds.`;
+  else if (sy > p.state.capLeft) problem = `Over the deposit cap. ${formatUnits(p.state.capLeft, 2)} xSTRK left.`;
+  else if (amount !== null && amount > 0n && sy < DUST) problem = TOO_SMALL;
 
   const box = (label: string) => (
     <AmountBox
@@ -185,7 +213,7 @@ export function useSpend(p: ActionProps) {
       side={
         p.user
           ? [
-              source.balance === null ? `${source.where} hidden` : `${source.where} ${formatUnits(source.balance, 2)}`,
+              source.balance === null ? unread : `${source.where} ${formatUnits(source.balance, 2)}`,
               source.balance === null && p.mode === 'private' ? (
                 <button key="show" type="button" className="text-button" disabled={p.readingPrivate} onClick={p.showPrivate}>
                   Show
@@ -227,7 +255,7 @@ export function useSpend(p: ActionProps) {
                 {o.symbol}
                 <span className="faint">{o.where}</span>
               </span>
-              <span className="num">{o.balance === null ? 'Hidden' : formatUnits(o.balance, 2)}</span>
+              <span className="num">{o.balance !== null ? formatUnits(o.balance, 2) : p.mode === 'private' ? 'Hidden' : p.user ? '…' : ''}</span>
             </button>
           </li>
         ))}
@@ -250,12 +278,29 @@ export function useSpend(p: ActionProps) {
   /** Types an amount worth `strk` STRK, in the token being paid with. */
   const fill = (strk: bigint) => setText(toInputText(isStrk ? strk : suggest((strk * ONE) / p.state.rate).value));
 
-  return { source, isStrk, amount, sy, strkValue, over, box, sheet, exactSy, wrap, fill, clear: () => setText('') };
+  const feeNote = tight && <FeeNote />;
+
+  return { source, isStrk, text, amount, sy, strkValue, problem, feeNote, box, sheet, exactSy, wrap, fill, clear: () => setText('') };
 }
+
+/** Said under the button, since the wallet has the last word on the fee. */
+export const FeeNote = () => (
+  <p className="hint">This leaves little or no STRK for the network fee. Max keeps {formatUnits(FEE_RESERVE, 0)} STRK back.</p>
+);
 
 /* Lock */
 
-const TOO_LARGE = 'Too large for the pool right now.';
+/** An amount that fits, when the one typed does not. */
+function Fits(props: { note: string; label: string; use: () => void }) {
+  return (
+    <p className="hint">
+      {props.note}{' '}
+      <button type="button" className="text-button" onClick={props.use}>
+        Use {props.label}
+      </button>
+    </p>
+  );
+}
 
 function LockForm(p: ActionProps) {
   const { market, state, mode, pool } = p;
@@ -300,9 +345,8 @@ function LockForm(p: ActionProps) {
   if (state.expired) problem = 'This market has matured. Locking is closed.';
   else if (pool?.paused) problem = 'The pool is paused for now, so locking is closed.';
   else if (spend.amount !== null && spend.amount > 0n) {
-    if (spend.over) problem = `More than your ${spend.source.where.toLowerCase()} holds.`;
-    else if (spend.sy > state.capLeft) problem = `Over the deposit cap. ${formatUnits(state.capLeft, 2)} xSTRK left.`;
-    else if (live && !fits) problem = TOO_LARGE;
+    problem = spend.problem;
+    if (problem === null && live && !fits) problem = TOO_LARGE;
   }
   const moved = problem === null && tradeRate !== null && smallRate !== null && smallRate - tradeRate > 0.005;
   // When the pool cannot take the amount, say what it can take at a rate worth having.
@@ -321,7 +365,8 @@ function LockForm(p: ActionProps) {
   // An offer that locks more than this lock would, or than a small lock with no amount yet.
   const [taking, setTaking] = useState<Offer | null>(null);
   const me = p.holder ? toAddress(p.holder) : null;
-  const best = p.offers.find((o) => o.maker !== me) ?? null;
+  const offers = p.offers ?? [];
+  const best = offers.find((o) => o.maker !== me) ?? null;
   const bestApy = best ? priceToApy(best.price, market.expiry, at) : null;
   const beatBy = bestApy !== null && live && !state.expired ? bestApy - (rate ?? smallRate ?? Infinity) : null;
   const offerBeats = beatBy !== null && beatBy > 0.0001;
@@ -336,6 +381,7 @@ function LockForm(p: ActionProps) {
       if (live && market.pool) {
         const [fresh, freshState, sy] = await Promise.all([loadPoolState(market.pool), loadMarketState(market), spend.exactSy()]);
         const ptOut = less(ptForSy(fresh, freshState.index, now(), sy), SLIPPAGE_BPS.buyPt);
+        holdTo(ptOut, quote ?? 0n, SLIPPAGE_BPS.buyPt);
         return spend.wrap(holder, buyPtCalls(market, holder, spend.source.token, amount, ptOut));
       }
       if (spend.source.fromShadow) return { kind: 'private', actions: lockFromShadow(market, holder, amount) };
@@ -374,14 +420,12 @@ function LockForm(p: ActionProps) {
       </dl>
       {problem && <p className="problem">{problem}</p>}
       {room && (
-        <p className="hint">
-          Up to {room.text} STRK locks {formatRate(room.apy)} a year or more.{' '}
-          <button type="button" className="text-button" onClick={() => spend.fill(room.value)}>
-            Use {room.text} STRK
-          </button>
-        </p>
+        <Fits
+          note={`Up to ${room.text} STRK locks ${formatRate(room.apy)} a year or more.`}
+          label={`${room.text} STRK`}
+          use={() => spend.fill(room.value)}
+        />
       )}
-      {moved && <p className="hint">This amount moves the pool's rate. Smaller amounts lock closer to the pool rate.</p>}
       {FAUCET_URL && mode === 'public' && p.canSign && p.held && p.held.strk === 0n && p.held.xstrk === 0n && (
         <p className="hint">
           This wallet has no {NETWORK_NAME} STRK.{' '}
@@ -390,10 +434,12 @@ function LockForm(p: ActionProps) {
           </a>
         </p>
       )}
-      <Primary p={p} label="Lock this rate" disabled={!ready} onClick={() => void submit()} />
-      {!live && p.offers.length > 0 && (
+      <Primary p={p} label="Lock this rate" typed={spend.text} disabled={!ready} onClick={() => void submit()} />
+      {moved && <p className="hint">This amount moves the pool's rate. Smaller amounts lock closer to the pool rate.</p>}
+      {spend.feeNote}
+      {!live && offers.length > 0 && (
         <button type="button" className="text-button offer-hint" onClick={p.showOffers}>
-          PT offers lock up to {formatRate(priceToApy(p.offers[0].price, market.expiry, at))} a year now
+          PT offers lock up to {formatRate(priceToApy(offers[0].price, market.expiry, at))} a year now
         </button>
       )}
       {offerBeats && best && bestApy !== null && (
@@ -410,7 +456,7 @@ function LockForm(p: ActionProps) {
         <Sheet title="Take offer" onClose={() => setTaking(null)}>
           <TakeOffer
             {...p}
-            offer={taking}
+            offer={offers.find((o) => o.id === taking.id) ?? taking}
             initial={spend.isStrk && spend.amount !== null && spend.amount > 0n ? spend.amount : undefined}
             done={() => setTaking(null)}
           />
@@ -466,7 +512,7 @@ function BuyYt(p: ActionProps & { pool: PoolState }) {
   }, [pool, state.index, spend.sy]);
   // Each YT bought sells a PT into the pool, which stops buying near its limit.
   const capped = fill !== null && fill.yt > 0n && fill.used * 1000n < spend.sy * 999n;
-  const quote = fill && !capped ? less(fill.yt, SLIPPAGE_BPS.buyYt) : null;
+  const quote = fill && fill.yt > 0n && !capped ? less(fill.yt, SLIPPAGE_BPS.buyYt) : null;
   // The router mints exactly `quote` YT and sends the rest back, so the YT cost what `quote` costs.
   const breakEven = useMemo(() => {
     if (quote === null || quote === 0n) return null;
@@ -482,9 +528,19 @@ function BuyYt(p: ActionProps & { pool: PoolState }) {
   let problem: string | null = null;
   if (state.expired) problem = 'This market has matured.';
   else if (pool.paused) problem = 'The pool is paused for now.';
-  else if (spend.over) problem = `More than your ${spend.source.where.toLowerCase()} holds.`;
+  else if (spend.problem) problem = spend.problem;
   else if (spend.amount !== null && spend.amount > 0n && quote === null) problem = TOO_LARGE;
   const ready = p.canSign && !!p.holder && !!quote && problem === null;
+  const tooLarge = problem === TOO_LARGE;
+  const room = useMemo(() => {
+    if (!tooLarge) return null;
+    try {
+      const amount = suggest((roomToBuyYt(pool, state.index, now()) * state.rate) / ONE);
+      return amount.value > 0n ? amount : null;
+    } catch {
+      return null;
+    }
+  }, [tooLarge, pool, state.index, state.rate]);
 
   async function submit() {
     const holder = p.holder;
@@ -494,6 +550,7 @@ function BuyYt(p: ActionProps & { pool: PoolState }) {
     const ok = await p.run('Buy YT', async () => {
       const [fresh, freshState, sy] = await Promise.all([loadPoolState(pool), loadMarketState(market), spend.exactSy()]);
       const ytOut = less(ytForSy(fresh, freshState.index, now(), sy), SLIPPAGE_BPS.buyYt);
+      holdTo(ytOut, quote ?? 0n, SLIPPAGE_BPS.buyYt);
       return spend.wrap(holder, buyYtCalls(market, holder, spend.source.token, amount, ytOut));
     });
     if (ok) spend.clear();
@@ -521,9 +578,12 @@ function BuyYt(p: ActionProps & { pool: PoolState }) {
         <Fact term="Pool rate, before fees and size">{formatRate(poolApy)} a year</Fact>
       </dl>
       {problem && <p className="problem">{problem}</p>}
-      <Primary p={p} label="Buy YT" disabled={!ready} onClick={() => void submit()} />
+      {room && <Fits note={`Up to ${room.text} STRK fits.`} label={`${room.text} STRK`} use={() => spend.fill(room.value)} />}
+      <Primary p={p} label="Buy YT" typed={spend.text} disabled={!ready} onClick={() => void submit()} />
+      {spend.feeNote}
       <p className="fine">
         YT gains if xSTRK yields more than the break-even until maturity, and loses if it yields less.
+        {earnsNothing(p) && ` On ${NETWORK_NAME} xSTRK earns nothing, so YT earns nothing here.`}
         {state.feeRate > 0n && ` The break-even includes the ${formatPercent(state.feeRate)} fee on yield.`} Unused funds come
         back as xSTRK.
       </p>
@@ -537,22 +597,16 @@ function SellYt(p: ActionProps & { pool: PoolState }) {
   const [text, setText] = useState('');
   const [keep, setKeep] = useState(false);
   const amount = parseUnits(text);
-  const yt = p.held?.yt ?? 0n;
-  const out = useMemo(() => {
-    if (amount === null || amount === 0n) return 0n;
-    try {
-      return quoteSellYt(pool, state.index, now(), amount);
-    } catch {
-      return null;
-    }
-  }, [pool, state.index, amount]);
+  const yt = p.held?.yt;
+  const sale = useSale(pool, state.index, 'yt', amount);
+  const { out } = sale;
 
   let problem: string | null = null;
   if (state.expired) problem = 'This market has matured.';
   else if (pool.paused) problem = 'The pool is paused for now.';
-  else if (p.user && amount !== null && amount > yt) problem = 'More YT than you hold.';
-  else if (out === null) problem = TOO_LARGE;
-  const ready = p.canSign && !!p.holder && amount !== null && amount > 0n && !!out && problem === null;
+  else if (yt !== undefined && amount !== null && amount > yt) problem = 'More YT than you hold.';
+  else problem = sale.problem;
+  const ready = p.canSign && !!p.holder && yt !== undefined && amount !== null && amount > 0n && !!out && problem === null;
 
   async function submit() {
     const holder = p.holder;
@@ -561,7 +615,9 @@ function SellYt(p: ActionProps & { pool: PoolState }) {
     const poolAddress = market.pool;
     const ok = await p.run('Sell YT', async () => {
       const [fresh, freshState] = await Promise.all([loadPoolState(poolAddress), loadMarketState(market)]);
-      const minOut = less(quoteSellYt(fresh, freshState.index, now(), amount), SLIPPAGE_BPS.sell);
+      const got = quoteSellYt(fresh, freshState.index, now(), amount);
+      holdTo(got, out ?? 0n, SLIPPAGE_BPS.sell);
+      const minOut = less(got, SLIPPAGE_BPS.sell);
       const calls = sellYtCalls(market, holder, amount, minOut);
       return mode === 'private' ? { kind: 'private', actions: runInShadow(market, user, calls, keep) } : { kind: 'public', calls };
     });
@@ -574,16 +630,57 @@ function SellYt(p: ActionProps & { pool: PoolState }) {
         label="You sell"
         text={text}
         setText={setText}
-        side={p.user ? [`Held ${formatUnits(yt, 2)}`, <MaxButton key="max" onClick={() => setText(toInputText(yt))} />] : []}
+        side={heldSide(p, 'Held', yt, setText)}
         token={<StaticToken kind="yt" label="YT" />}
       />
       <Joint />
       <QuoteBox label="You get" amount={out ?? 0n} unit="xSTRK" note={`Worth ${formatRounded(((out ?? 0n) * state.rate) / ONE, 2)} STRK today`} />
       {mode === 'private' && <KeepChoice keep={keep} setKeep={setKeep} />}
       {problem && <p className="problem">{problem}</p>}
-      <Primary p={p} label="Sell YT" disabled={!ready} onClick={() => void submit()} />
+      {problem === TOO_LARGE && sale.room && (
+        <Fits note={`Up to ${sale.room.text} YT fits.`} label={`${sale.room.text} YT`} use={() => setText(toInputText(sale.room!.value))} />
+      )}
+      <Primary p={p} label="Sell YT" typed={text} disabled={!ready} onClick={() => void submit()} />
+      {problem === null && sale.under > 0.1 && <p className="hint">{underText(sale.under)}</p>}
     </>
   );
+}
+
+/** A sale to the pool: what it pays, how far that is under the pool's current price, and what fits instead. */
+function useSale(pool: PoolState, index: bigint, kind: 'pt' | 'yt', amount: bigint | null) {
+  const isPt = kind === 'pt';
+  const { out, under } = useMemo(() => {
+    if (amount === null || amount === 0n) return { out: 0n, under: 0 };
+    try {
+      const got = (isPt ? quoteSellPt : quoteSellYt)(pool, index, now(), amount);
+      if (got < 0n) return { out: null, under: 0 };
+      const fair = fairSy(pool, index, now(), isPt ? amount : 0n, isPt ? 0n : amount);
+      return { out: got, under: fair > 0n ? 1 - Number((got * 10000n) / fair) / 10000 : 0 };
+    } catch {
+      return { out: null, under: 0 };
+    }
+  }, [pool, index, isPt, amount]);
+  const room = useMemo(() => {
+    if (out !== null) return null;
+    try {
+      const most = suggest((isPt ? roomToSellPt : roomToSellYt)(pool, index, now()));
+      return most.value > 0n ? most : null;
+    } catch {
+      return null;
+    }
+  }, [out, pool, index, isPt]);
+  const problem = amount !== null && amount > 0n && amount < DUST ? TOO_SMALL : out === null ? TOO_LARGE : null;
+  return { out, under, room, problem };
+}
+
+export const underText = (under: number) =>
+  `You get ${formatRate(under)} less than at the pool's current price, because this is a lot for the pool.`;
+
+/** Beside a sell amount: what is held, once read, and Max. */
+export function heldSide(p: ActionProps, word: string, held: bigint | undefined, setText: (text: string) => void): ReactNode[] {
+  if (!p.user) return [];
+  if (held === undefined) return ['Reading your balance…'];
+  return [`${word} ${formatUnits(held, 2)}`, <MaxButton key="max" onClick={() => setText(toInputText(held))} />];
 }
 
 /* Exit: sell PT to the pool, or redeem */
@@ -612,21 +709,15 @@ function SellPt(p: ActionProps & { pool: PoolState }) {
   const [text, setText] = useState('');
   const [keep, setKeep] = useState(false);
   const amount = parseUnits(text);
-  const pt = p.held?.pt ?? 0n;
-  const out = useMemo(() => {
-    if (amount === null || amount === 0n) return 0n;
-    try {
-      return quoteSellPt(pool, state.index, now(), amount);
-    } catch {
-      return null;
-    }
-  }, [pool, state.index, amount]);
+  const pt = p.held?.pt;
+  const sale = useSale(pool, state.index, 'pt', amount);
+  const { out } = sale;
 
   let problem: string | null = null;
   if (pool.paused) problem = 'The pool is paused for now. You can still redeem PT + YT.';
-  else if (p.user && amount !== null && amount > pt) problem = 'More PT than you hold.';
-  else if (out === null) problem = TOO_LARGE;
-  const ready = p.canSign && !!p.holder && amount !== null && amount > 0n && !!out && problem === null;
+  else if (pt !== undefined && amount !== null && amount > pt) problem = 'More PT than you hold.';
+  else problem = sale.problem;
+  const ready = p.canSign && !!p.holder && pt !== undefined && amount !== null && amount > 0n && !!out && problem === null;
 
   async function submit() {
     const holder = p.holder;
@@ -635,7 +726,9 @@ function SellPt(p: ActionProps & { pool: PoolState }) {
     const poolAddress = market.pool;
     const ok = await p.run('Sell PT', async () => {
       const [fresh, freshState] = await Promise.all([loadPoolState(poolAddress), loadMarketState(market)]);
-      const minOut = less(quoteSellPt(fresh, freshState.index, now(), amount), SLIPPAGE_BPS.sell);
+      const got = quoteSellPt(fresh, freshState.index, now(), amount);
+      holdTo(got, out ?? 0n, SLIPPAGE_BPS.sell);
+      const minOut = less(got, SLIPPAGE_BPS.sell);
       const calls = sellPtCalls(market, holder, amount, minOut);
       return mode === 'private' ? { kind: 'private', actions: runInShadow(market, user, calls, keep) } : { kind: 'public', calls };
     });
@@ -648,14 +741,18 @@ function SellPt(p: ActionProps & { pool: PoolState }) {
         label="You sell"
         text={text}
         setText={setText}
-        side={p.user ? [`Held ${formatUnits(pt, 2)}`, <MaxButton key="max" onClick={() => setText(toInputText(pt))} />] : []}
+        side={heldSide(p, 'Held', pt, setText)}
         token={<StaticToken kind="pt" label="PT" />}
       />
       <Joint />
       <QuoteBox label="You get" amount={out ?? 0n} unit="xSTRK" note={`Worth ${formatRounded(((out ?? 0n) * state.rate) / ONE, 2)} STRK today`} />
       {mode === 'private' && <KeepChoice keep={keep} setKeep={setKeep} />}
       {problem && <p className="problem">{problem}</p>}
-      <Primary p={p} label="Sell PT" disabled={!ready} onClick={() => void submit()} />
+      {problem === TOO_LARGE && sale.room && (
+        <Fits note={`Up to ${sale.room.text} PT fits.`} label={`${sale.room.text} PT`} use={() => setText(toInputText(sale.room!.value))} />
+      )}
+      <Primary p={p} label="Sell PT" typed={text} disabled={!ready} onClick={() => void submit()} />
+      {problem === null && sale.under > 0.02 && <p className="hint">{underText(sale.under)}</p>}
       <p className="fine">Selling before maturity gives up the fixed rate for the time left.</p>
     </>
   );
@@ -667,16 +764,15 @@ function RedeemForm(p: ActionProps) {
   const [keep, setKeep] = useState(false);
 
   const amount = parseUnits(text);
-  const pt = p.held?.pt ?? 0n;
-  const yt = p.held?.yt ?? 0n;
-  const max = state.expired ? pt : pt < yt ? pt : yt;
+  const held = p.held;
+  const max = held ? (state.expired || held.pt < held.yt ? held.pt : held.yt) : undefined;
   const out = amount === null ? 0n : syFromPy(amount, state.index);
 
   let problem: string | null = null;
-  if (p.user && amount !== null && amount > max) {
-    problem = state.expired || pt <= yt ? 'More PT than you hold.' : 'Before maturity, each PT needs one YT.';
+  if (held && max !== undefined && amount !== null && amount > max) {
+    problem = state.expired || held.pt <= held.yt ? 'More PT than you hold.' : 'Before maturity, each PT needs one YT.';
   }
-  const ready = p.canSign && !!p.holder && amount !== null && amount > 0n && out > 0n && problem === null;
+  const ready = p.canSign && !!p.holder && max !== undefined && amount !== null && amount > 0n && out > 0n && problem === null;
 
   async function submit() {
     const holder = p.holder;
@@ -697,14 +793,14 @@ function RedeemForm(p: ActionProps) {
         label={state.expired ? 'You redeem PT' : 'You redeem PT and YT'}
         text={text}
         setText={setText}
-        side={p.user ? [`Available ${formatUnits(max, 2)}`, <MaxButton key="max" onClick={() => setText(toInputText(max))} />] : []}
+        side={heldSide(p, 'Available', max, setText)}
         token={state.expired ? <StaticToken kind="pt" label="PT" /> : <StaticToken pair label="PT + YT" />}
       />
       <Joint />
       <QuoteBox label="You get" amount={out} unit="xSTRK" note={`Worth ${formatRounded((out * state.rate) / ONE, 2)} STRK today`} />
       {mode === 'private' && <KeepChoice keep={keep} setKeep={setKeep} />}
       {problem && <p className="problem">{problem}</p>}
-      <Primary p={p} label="Redeem" disabled={!ready} onClick={() => void submit()} />
+      <Primary p={p} label="Redeem" typed={text} disabled={!ready} onClick={() => void submit()} />
       <p className="fine">
         {state.expired ? 'After maturity, PT redeems on its own.' : 'Before maturity, each PT redeems together with one YT.'}
       </p>
@@ -735,12 +831,16 @@ function ClaimForm(p: ActionProps) {
         amount={claimable}
         digits={4}
         unit="xSTRK"
-        note={`Worth ${formatRounded((claimable * state.rate) / ONE, 4)} STRK today`}
+        note={p.user && !p.held ? 'Reading your balance…' : `Worth ${formatRounded((claimable * state.rate) / ONE, 4)} STRK today`}
         first
       />
       {mode === 'private' && <KeepChoice keep={keep} setKeep={setKeep} />}
       <Primary p={p} label="Claim yield" disabled={!ready} onClick={() => void submit()} />
-      <p className="fine">YT earns while the xSTRK rate rises, until maturity. Shown after the {formatPercent(state.feeRate)} fee.</p>
+      <p className="fine">
+        YT earns while the xSTRK rate rises, until maturity.
+        {earnsNothing(p) && ` On ${NETWORK_NAME} it does not rise, so there is nothing to earn here.`} Shown after the{' '}
+        {formatPercent(state.feeRate)} fee.
+      </p>
     </>
   );
 }
@@ -761,18 +861,34 @@ export function AmountBox(props: {
         <span className="faint">{props.side}</span>
       </div>
       <div className="box-entry">
-        <input
-          className="amount"
-          aria-label={props.label}
-          inputMode="decimal"
-          autoComplete="off"
-          placeholder="0"
-          value={props.text}
-          onChange={(e: ChangeEvent<HTMLInputElement>) => props.setText(e.target.value)}
-        />
+        <NumberField label={props.label} text={props.text} setText={props.setText} />
         {props.token}
       </div>
     </div>
+  );
+}
+
+/** A number typed by hand. It always shows the number it is read as, however it was typed or pasted. */
+export function NumberField(props: { label: string; text: string; setText: (text: string) => void }) {
+  const digits = props.text.length;
+  return (
+    <input
+      className={digits > 14 ? 'amount longer' : digits > 9 ? 'amount long' : 'amount'}
+      aria-label={props.label}
+      inputMode="decimal"
+      enterKeyHint="done"
+      autoComplete="off"
+      placeholder="0"
+      value={props.text}
+      onChange={(e: ChangeEvent<HTMLInputElement>) => {
+        const next = cleanAmount(e.target.value);
+        if (next !== null) props.setText(next);
+      }}
+      onKeyDown={(e) => {
+        // Done on a phone keyboard: close it.
+        if (e.key === 'Enter') e.currentTarget.blur();
+      }}
+    />
   );
 }
 
@@ -829,17 +945,88 @@ export function KeepChoice(props: { keep: boolean; setKeep: (keep: boolean) => v
   );
 }
 
-export function Primary(props: { p: ActionProps; label: string; disabled: boolean; onClick: () => void }) {
-  if (!props.p.user) {
-    return (
-      <button type="button" className="primary" onClick={props.p.connect}>
-        Connect wallet
-      </button>
-    );
-  }
+/**
+ * On a phone the tab bar or the keyboard can cover the main button and what is said above it. Each
+ * new amount scrolls just far enough to show them: at once, or when the typing is done. Returns
+ * what calls that off, for when the button is pressed first.
+ */
+function useReveal(button: RefObject<HTMLElement | null>, typed: string): () => void {
+  const seen = useRef(typed);
+  const callOff = useRef(() => {});
+  useEffect(() => {
+    if (typed === '') seen.current = '';
+    if (typed === seen.current || !window.matchMedia('(max-width: 959px)').matches) return;
+    const typing = () => document.activeElement?.classList.contains('amount') ?? false;
+    const view = window.visualViewport;
+    let lowest = view?.height ?? 0;
+    let timer = 0;
+    const stop = () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('focusout', left);
+      window.removeEventListener('touchmove', stop);
+      view?.removeEventListener('resize', grew);
+    };
+    const bring = () => button.current?.scrollIntoView({ block: 'nearest', behavior: glide() });
+    const reveal = () => {
+      stop();
+      seen.current = typed;
+      bring();
+      // A closing keyboard can stop the first scroll halfway. The second does nothing if it arrived.
+      timer = window.setTimeout(() => {
+        stop();
+        bring();
+      }, 400);
+      window.addEventListener('touchmove', stop, { passive: true });
+    };
+    const left = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => !typing() && reveal(), 120);
+    };
+    // Some keyboards close without the field letting go: the view grows back instead.
+    const grew = () => {
+      const height = view?.height ?? 0;
+      if (height > lowest + 120) reveal();
+      else lowest = Math.min(lowest, height);
+    };
+    callOff.current = stop;
+    if (typing()) {
+      document.addEventListener('focusout', left);
+      view?.addEventListener('resize', grew);
+    } else reveal();
+    return stop;
+  }, [typed, button]);
+  return () => callOff.current();
+}
+
+/** The main button of a form. It connects or switches the wallet first when that is what is missing. */
+export function Primary(props: {
+  p: ActionProps;
+  label: string;
+  disabled: boolean;
+  onClick: () => void;
+  /** What is in the form's amount field, if it has one. */
+  typed?: string;
+}) {
+  const { user, onChain, connect, switchChain } = props.p;
+  const button = useRef<HTMLButtonElement>(null);
+  const stayPut = useReveal(button, props.typed ?? '');
+  const [label, act, disabled] = !user
+    ? ['Connect wallet', connect, false]
+    : !onChain
+      ? [`Switch to ${NETWORK_NAME}`, switchChain, false]
+      : [props.label, props.onClick, props.disabled];
   return (
-    <button type="button" className="primary" disabled={props.disabled} onClick={props.onClick}>
-      {props.label}
+    <button
+      type="button"
+      className="primary"
+      ref={button}
+      disabled={disabled}
+      onClick={() => {
+        stayPut();
+        act();
+      }}
+    >
+      {label}
     </button>
   );
 }
