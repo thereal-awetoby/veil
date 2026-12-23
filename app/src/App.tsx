@@ -749,7 +749,9 @@ export function App() {
     <div className="app" data-mode={mode} data-hidden={hidden || undefined}>
       <header className="top">
         <div className="brand">
-          <Logo />
+          <a href="../" title="About Veil">
+            <Logo />
+          </a>
         </div>
         <div className="mode" role="group" aria-label="Mode">
           <button

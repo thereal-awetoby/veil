@@ -6,7 +6,7 @@ Testnet only. The contracts are not audited.
 
 ## On Sepolia
 
-The app runs at https://awetoby.asgaya.org/veil/. Its first market matures on 30 June 2027:
+The front page is at https://awetoby.asgaya.org/veil/ and the app at https://awetoby.asgaya.org/veil/app/. The first market matures on 30 June 2027:
 
 | Contract | Address |
 |---|---|
@@ -38,7 +38,7 @@ Rates are in STRK, not dollars.
 
 ```
 contracts/   Cairo: SY, PT, YT, Market (pool), Router, OfferBoard, tests
-app/         Vite + React + TypeScript web app for phone and desktop
+app/         The website: a front page and, at app/app/, the Vite + React + TypeScript app for phone and desktop
 ```
 
 ## Contracts
@@ -205,6 +205,8 @@ npm install
 npm run dev
 ```
 
+The dev server shows the front page at `/` and the app at `/app/`.
+
 Set the deployed addresses in `app/src/config.ts`:
 
 - `MARKETS`: one entry for each maturity. The first that has not matured opens by default.
@@ -227,7 +229,13 @@ In the browser the app keeps the name of the last wallet, whether amounts are hi
 
 On a phone, open the site in a wallet app's own browser. When the app finds no wallet on a phone, it offers a link that opens the page in Xverse, and a button that copies the link for other wallets.
 
-`npm run build` type-checks and writes the site to `app/dist`.
+`npm run build` type-checks and writes the site to `app/dist`: the front page as `index.html` and the app as `app/index.html`. Links to a market from before the app moved, like `/veil/#2027-12-31`, are sent on to it.
+
+### Front page
+
+`index.html` holds the words and `src/landing/` the rest. The hall behind them is drawn with WebGL 2 and no library: `journey.ts` says where the camera is at each stop, `world.ts` what moves, `silk.ts` is the cloth, and `scene.ts` with `shaders.ts` draws it. The camera frames each stop to the space its words leave, so the words can change without touching it. Without WebGL 2 the page shows a still picture, and for people who ask for less motion it shows one still view for each stop.
+
+The rates come straight from the pools in `MARKETS`. The screens in `src/landing/screens/` are pictures; those of features still in the works show example figures, and the page says so.
 
 ## Licence
 

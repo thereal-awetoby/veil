@@ -1,0 +1,79 @@
+/* What every page of Veil shares: its fonts, its colours and its glass. */
+@font-face {
+  font-family: 'Bluu Next';
+  src: url('./fonts/bluunext-titling.woff2') format('woff2');
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Hanken Grotesk';
+  src: url('./fonts/hanken-grotesk.woff2') format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: dark;
+  --night: #03050b;
+  --bone: #eef2f8;
+  --ash: #afb9c8;
+  --smoke: #6d7787;
+  --sky: #a9cbff;
+  --lilac: #b8a6f8;
+  --ember: #ff8d63;
+
+  /* Glass: translucent fills, frosted behind, lit along the top edge. */
+  --glass: rgb(255 255 255 / 0.065);
+  --glass-inner: rgb(255 255 255 / 0.05);
+  --glass-control: rgb(255 255 255 / 0.1);
+  --glass-control-on: rgb(255 255 255 / 0.18);
+  --glass-dense: rgb(17 19 27 / 0.82);
+  --line: rgb(255 255 255 / 0.1);
+  /* Blur stays well under each pane's height: larger radii sample mirrored edges and look sharp. */
+  --frost: blur(24px) saturate(170%);
+  --frost-bar: blur(18px) saturate(190%);
+  --frost-heavy: blur(30px) saturate(190%);
+  --shine: inset 0 1px 0 rgb(255 255 255 / 0.16), inset 0 -1px 0 rgb(255 255 255 / 0.03);
+  --lift: 0 22px 48px -18px rgb(0 0 0 / 0.6);
+
+  /* Older names, now glass. */
+  --graphite: var(--glass);
+  --slate: var(--glass-inner);
+  --slate-2: var(--glass-control);
+
+  /* Links, icons, rings and sliders take the accent; filled buttons take the action colour. */
+  --accent: var(--sky);
+  --accent-wash: rgb(169 203 255 / 0.12);
+  --action: var(--bone);
+  --action-ink: #06182c;
+
+  /* Chart colours by what they show, the same in both modes: the fixed rate in blue, xSTRK in silver. */
+  --series-fixed: #338ced;
+  --series-float: #b9c6da;
+
+  /* Bluu Next has one weight and is for large figures and titles only. */
+  --display: 'Bluu Next', Georgia, 'Times New Roman', serif;
+  --font: 'Hanken Grotesk', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+}
+
+/* Without a frosted backdrop, or when asked for less transparency, panes are solid. */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  :root {
+    --glass: #11131a;
+    --glass-inner: #171a22;
+    --glass-control: #20232c;
+    --glass-control-on: #2a2e38;
+    --glass-dense: #11131a;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --glass: #11131a;
+    --glass-inner: #171a22;
+    --glass-control: #20232c;
+    --glass-control-on: #2a2e38;
+    --glass-dense: #11131a;
+  }
+}
