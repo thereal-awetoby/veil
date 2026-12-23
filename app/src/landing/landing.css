@@ -1,0 +1,770 @@
+/*
+ * Veil's front page. A drawn hall fills the window and the words scroll over it, one stop after
+ * another; the script moves the camera to match. Without the script or the graphics for it, the
+ * same words and screens stand on a still picture instead. `.live` on the root tells them apart.
+ */
+@import '../theme.css';
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  background: var(--night);
+  scroll-behavior: smooth;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  color: var(--bone);
+  font-family: var(--font);
+  font-size: 17px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+}
+
+h1,
+h2,
+h3,
+p,
+ul,
+dl,
+dd,
+figure {
+  margin: 0;
+  padding: 0;
+}
+
+a {
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--sky);
+  outline-offset: 3px;
+}
+
+h1,
+h2 {
+  font-family: var(--display);
+  font-weight: 400;
+  line-height: 1.02;
+  letter-spacing: -0.012em;
+  text-wrap: balance;
+}
+
+h1 {
+  font-size: clamp(50px, 14.2vw, 96px);
+}
+
+h2 {
+  font-size: clamp(34px, 9.4vw, 58px);
+}
+
+h3 {
+  font-size: 15px;
+  font-weight: 500;
+}
+
+/* Sentences in a heading start on a line of their own where they fit. */
+h2 span,
+.whole {
+  display: inline-block;
+}
+
+p {
+  text-wrap: pretty;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+/* The hall */
+
+.hall {
+  display: none;
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: -1;
+  width: 100%;
+  height: 100vh;
+  height: 100lvh;
+  transition: opacity 0.22s;
+}
+
+.live .hall {
+  display: block;
+}
+
+/* The bar, as in the app */
+
+.bar {
+  position: fixed;
+  top: max(10px, env(safe-area-inset-top));
+  left: 50%;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: min(100% - 20px, 1176px);
+  height: 58px;
+  padding: 0 9px;
+  border-radius: 29px;
+  background-color: rgb(20 22 32 / 0.58);
+  box-shadow: var(--shine), var(--lift);
+  -webkit-backdrop-filter: var(--frost-bar);
+  backdrop-filter: var(--frost-bar);
+  transform: translateX(-50%);
+}
+
+/* The rim of the glass: a ring lit from the top left. */
+.bar::before,
+.pane::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  padding: 1px;
+  border-radius: inherit;
+  background: linear-gradient(
+    155deg,
+    rgb(255 255 255 / 0.34),
+    rgb(255 255 255 / 0.07) 32%,
+    rgb(255 255 255 / 0.02) 62%,
+    rgb(255 255 255 / 0.14)
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-right: auto;
+  font-family: var(--display);
+  font-size: 23px;
+  text-decoration: none;
+}
+
+.logo {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background:
+    radial-gradient(90% 80% at 8% 0%, rgb(48 103 195 / 0.75), transparent 70%),
+    radial-gradient(70% 60% at 96% 104%, rgb(203 202 208 / 0.75), transparent 72%),
+    linear-gradient(#04182f, #053355);
+  fill: #fff;
+}
+
+.bar nav {
+  display: none;
+}
+
+.button {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 54px;
+  padding: 0 28px;
+  border-radius: 999px;
+  background: var(--action);
+  color: var(--action-ink);
+  font-size: 17px;
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.button.quiet {
+  background: rgb(255 255 255 / 0.1);
+  color: var(--bone);
+  box-shadow: var(--shine);
+  -webkit-backdrop-filter: var(--frost-bar);
+  backdrop-filter: var(--frost-bar);
+}
+
+.button.small {
+  height: 40px;
+  padding: 0 18px;
+  font-size: 15px;
+}
+
+.button:hover {
+  filter: brightness(0.94);
+}
+
+.button.quiet:hover {
+  filter: none;
+  background: rgb(255 255 255 / 0.16);
+}
+
+.button:active {
+  filter: brightness(0.88);
+}
+
+.buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 22px;
+}
+
+/* A stop: its words rest on the window for a while, then make way for the next. */
+
+.stop {
+  position: relative;
+  padding: 0 20px;
+}
+
+.rest {
+  max-width: 1176px;
+  margin: 0 auto;
+}
+
+.words > p {
+  margin-top: 12px;
+  color: #c8d1de;
+}
+
+.middle .words {
+  text-align: center;
+}
+
+.middle .words > p {
+  max-width: 32em;
+  margin-inline: auto;
+  text-wrap: balance;
+}
+
+.middle .buttons {
+  justify-content: center;
+}
+
+.words .note,
+.note {
+  margin-top: 14px;
+  color: var(--ash);
+  font-size: 14px;
+}
+
+.words > .soon {
+  width: fit-content;
+  margin: 0 0 14px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: rgb(169 203 255 / 0.14);
+  color: var(--sky);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.live .stop {
+  height: 130vh;
+  height: 130svh;
+  margin-bottom: -40vh;
+  margin-bottom: -40svh;
+  pointer-events: none;
+}
+
+.live .stop.last {
+  height: 100vh;
+  height: 100svh;
+  margin-bottom: 0;
+}
+
+.live .rest {
+  position: sticky;
+  top: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  height: 100vh;
+  height: 100svh;
+  padding-bottom: calc(26px + env(safe-area-inset-bottom));
+}
+
+.live .words {
+  opacity: var(--near, 1);
+}
+
+/* Stops overlap, so only the words on show take the pointer. */
+.live .words {
+  pointer-events: auto;
+}
+
+.live .away .words {
+  pointer-events: none;
+}
+
+/* The walls show the screens. The pictures stay for screen readers, and to load from. */
+.live .screen {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+/* Holds its line until the rate is in, so nothing moves when it comes. */
+#now {
+  min-height: 1.45em;
+}
+
+/* Panes */
+
+.pane {
+  position: relative;
+  margin-top: 18px;
+  padding: 14px 16px 15px;
+  border-radius: 24px;
+  background-color: rgb(20 22 34 / 0.55);
+  box-shadow: var(--shine), var(--lift);
+  -webkit-backdrop-filter: var(--frost);
+  backdrop-filter: var(--frost);
+}
+
+.pane .note {
+  margin-top: 10px;
+}
+
+.rates ul {
+  margin-top: 4px;
+  list-style: none;
+}
+
+.rates li {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 7px 0;
+  border-top: 1px solid var(--line);
+}
+
+.rates li:first-child {
+  border-top: 0;
+}
+
+.rates .left-until {
+  margin-right: auto;
+  color: var(--ash);
+  font-size: 15px;
+}
+
+.rates strong {
+  font-family: var(--display);
+  font-size: 27px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+}
+
+.pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 18px;
+  margin-top: 18px;
+  text-align: left;
+}
+
+.pair dt {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-weight: 500;
+}
+
+.pair dd {
+  margin-top: 7px;
+  color: #c8d1de;
+  font-size: 15px;
+}
+
+.token {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: linear-gradient(150deg, #fff, #a9b2c0);
+  color: #101725;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.token.blue {
+  background: linear-gradient(150deg, #7cc4ff, #1f55e0);
+  color: #fff;
+}
+
+.chain-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-right: -6px;
+}
+
+.mode {
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgb(0 0 0 / 0.26);
+  box-shadow:
+    inset 0 1px 2px rgb(0 0 0 / 0.35),
+    inset 0 0 0 1px rgb(255 255 255 / 0.05);
+}
+
+.mode button {
+  height: 34px;
+  padding: 0 13px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ash);
+  font: 500 14px var(--font);
+  cursor: pointer;
+  transition:
+    background-color 0.25s,
+    color 0.25s;
+}
+
+.mode button[aria-pressed='true'] {
+  background: var(--glass-control-on);
+  color: var(--bone);
+}
+
+.chain dl {
+  margin-top: 6px;
+}
+
+.chain dl > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 6px 0;
+  border-top: 1px solid var(--line);
+  font-size: 15px;
+}
+
+.chain dl > div:first-child {
+  border-top: 0;
+}
+
+.chain dt {
+  color: var(--ash);
+}
+
+.chain dd {
+  text-align: right;
+}
+
+.chain[data-mode='public'] .in-private,
+.chain[data-mode='private'] .in-public {
+  display: none;
+}
+
+.chain .in-private {
+  color: var(--lilac);
+}
+
+footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px 22px;
+  margin-top: 26px;
+  color: var(--ash);
+  font-size: 15px;
+}
+
+footer a {
+  text-decoration-color: rgb(255 255 255 / 0.25);
+  text-underline-offset: 3px;
+}
+
+/* Wide windows: words to one side, or in the middle under the star */
+
+@media (min-width: 760px) and (orientation: landscape) {
+  h1 {
+    font-size: clamp(60px, 6.9vw, 116px);
+  }
+
+  h2 {
+    font-size: clamp(40px, 4.3vw, 68px);
+  }
+
+  body {
+    font-size: 18px;
+  }
+
+  .stop {
+    padding: 0 32px;
+  }
+
+  .bar {
+    width: min(100% - 48px, 1176px);
+    top: 16px;
+  }
+
+  .bar nav {
+    display: flex;
+    gap: 4px;
+    margin-right: 10px;
+  }
+
+  .bar nav a {
+    padding: 8px 13px;
+    border-radius: 999px;
+    color: var(--ash);
+    font-size: 15px;
+    font-weight: 500;
+    text-decoration: none;
+    transition: color 0.2s;
+  }
+
+  .bar nav a:hover {
+    color: var(--bone);
+  }
+
+  .live .rest {
+    padding-bottom: 5.5vh;
+  }
+
+  .live .left .rest,
+  .live .right .rest {
+    justify-content: center;
+    padding: 80px 0 0;
+  }
+
+  .live .left .words,
+  .live .right .words {
+    width: min(36.5%, 450px);
+  }
+
+  .live .left h2,
+  .live .right h2 {
+    font-size: clamp(32px, 3.45vw, 52px);
+  }
+
+  .live .right .words {
+    margin-left: auto;
+  }
+
+  .pair {
+    grid-template-columns: 17em 17em;
+    justify-content: center;
+    gap: 44px;
+  }
+
+  .pair dd {
+    font-size: 16px;
+  }
+}
+
+@media (min-width: 1700px) and (min-height: 900px) {
+  body {
+    font-size: 20px;
+  }
+
+  .rest,
+  .bar {
+    max-width: 1440px;
+  }
+
+  .bar {
+    width: 1440px;
+  }
+
+  .live .left .words,
+  .live .right .words {
+    width: 520px;
+  }
+
+  .live .left h2,
+  .live .right h2 {
+    font-size: 62px;
+  }
+
+  .note,
+  .words .note,
+  .pair dd {
+    font-size: 16px;
+  }
+
+  .rates li,
+  .rates .left-until,
+  .chain dl > div,
+  h3 {
+    font-size: 17px;
+  }
+}
+
+/* A phone on its side */
+@media (max-height: 520px) and (orientation: landscape) {
+  body {
+    font-size: 15px;
+    line-height: 1.38;
+  }
+
+  h1 {
+    font-size: 46px;
+  }
+
+  h2,
+  .live .left h2,
+  .live .right h2 {
+    font-size: 27px;
+  }
+
+  .bar {
+    top: 8px;
+    height: 50px;
+  }
+
+  .logo {
+    width: 34px;
+    height: 34px;
+  }
+
+  .live .left .words,
+  .live .right .words {
+    width: 45%;
+  }
+
+  .live .left .rest,
+  .live .right .rest {
+    padding-top: 62px;
+  }
+
+  .live .rest {
+    padding-bottom: 14px;
+  }
+
+  .words > p,
+  .pair {
+    margin-top: 7px;
+  }
+
+  .buttons {
+    margin-top: 12px;
+  }
+
+  .button {
+    height: 44px;
+  }
+
+  .button.small {
+    height: 34px;
+  }
+
+  .first .note {
+    display: none;
+  }
+
+  .pane {
+    margin-top: 9px;
+    padding: 8px 14px 9px;
+    border-radius: 20px;
+  }
+
+  .pane .note,
+  .note,
+  .words .note {
+    margin-top: 5px;
+    font-size: 12px;
+  }
+
+  .rates li {
+    padding: 2px 0;
+  }
+
+  .rates strong {
+    font-size: 22px;
+  }
+
+  .chain dl > div {
+    padding: 3px 0;
+    font-size: 14px;
+  }
+
+  .mode button {
+    height: 28px;
+  }
+
+  .words > .soon {
+    margin-bottom: 8px;
+    padding: 2px 10px;
+    font-size: 12px;
+  }
+
+  footer {
+    margin-top: 12px;
+    font-size: 13px;
+  }
+}
+
+/* Without the hall: a still picture, and the screens on the page */
+
+html:not(.live) body::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: -1;
+  height: 100vh;
+  height: 100svh;
+  background: url('./screens/hall.avif') center top / cover;
+  -webkit-mask: linear-gradient(#000 45%, transparent);
+  mask: linear-gradient(#000 45%, transparent);
+}
+
+html:not(.live) .rest {
+  padding: 48px 0;
+  scroll-margin-top: 60px;
+}
+
+html:not(.live) .first .rest {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  min-height: 100vh;
+  min-height: 100svh;
+}
+
+html:not(.live) .screen img {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin-top: 28px;
+  border-radius: 20px;
+  box-shadow: 0 0 0 1px rgb(120 170 255 / 0.4);
+}
+
+html:not(.live) .second {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  * {
+    transition: none !important;
+  }
+
+  .hall {
+    transition: opacity 0.22s !important;
+  }
+}

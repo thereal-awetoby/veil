@@ -5,28 +5,43 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="theme-color" content="#03050b" />
     <meta name="color-scheme" content="dark" />
-    <title>Veil</title>
+    <title>Veil: fixed rates on STRK</title>
     <meta
       name="description"
-      content="Lock a fixed STRK rate on Endur's xSTRK, from your wallet or a private shadow account. Starknet Sepolia testnet."
+      content="Lock STRK or xSTRK at a fixed rate and know what comes back, and when. From your wallet or a private shadow account. Starknet Sepolia testnet."
     />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Veil" />
-    <meta property="og:title" content="Veil: fixed rates on xSTRK" />
+    <meta property="og:title" content="Veil: fixed rates on STRK" />
     <meta
       property="og:description"
-      content="Lock a fixed STRK rate on Endur's xSTRK, from your wallet or a private shadow account. Starknet Sepolia testnet."
+      content="Lock STRK or xSTRK at a fixed rate and know what comes back, and when. From your wallet or a private shadow account. Starknet Sepolia testnet."
     />
     <meta property="og:url" content="https://awetoby.asgaya.org/veil/" />
-    <meta property="og:image" content="https://awetoby.asgaya.org/veil/card.jpg" />
+    <meta property="og:image" content="https://awetoby.asgaya.org/veil/share.jpg" />
     <meta property="og:image:type" content="image/jpeg" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content="Fixed rates on xSTRK, beside Veil's white star" />
+    <meta property="og:image:alt" content="Fixed rates on STRK, beside Veil's star under blue silk" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:image" content="https://awetoby.asgaya.org/veil/card.jpg" />
+    <meta name="twitter:image" content="https://awetoby.asgaya.org/veil/share.jpg" />
+    <script>
+      // The app is at app/. Links from before this page existed, the home screen icon, and a server
+      // that answers app/ with this page all go on to it.
+      (function () {
+        var at = location;
+        var to = '';
+        if (/\/app$/.test(at.pathname)) to = at.pathname + '/';
+        else if (/\/app\/$/.test(at.pathname)) to = at.pathname + 'index.html';
+        else if (/^#\d{4}-\d\d-\d\d$/.test(at.hash) || matchMedia('(display-mode: standalone)').matches || navigator.standalone)
+          to = 'app/';
+        if (to) at.replace(to + at.search + at.hash);
+        else if (window.WebGL2RenderingContext) document.documentElement.className = 'live';
+      })();
+    </script>
     <link rel="preload" href="/src/fonts/bluunext-titling.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/src/fonts/hanken-grotesk.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="/src/landing/landing.css" />
     <!-- Browsers keep icons by file name, so new artwork needs new names. -->
     <link rel="manifest" href="/veil.webmanifest" />
     <link rel="apple-touch-icon" href="/star-180.png" />
@@ -41,8 +56,235 @@
     />
   </head>
   <body>
-    <div id="root"></div>
-    <noscript>Veil needs JavaScript. Turn it on for this page and reload.</noscript>
-    <script type="module" src="/src/main.tsx"></script>
+    <canvas class="hall" aria-hidden="true"></canvas>
+
+    <header class="bar">
+      <a class="brand" href="#top">
+        <svg class="logo" viewBox="-24 -24 48 48" width="40" height="40" aria-hidden="true">
+          <path fill-rule="evenodd" d="M-0.17 -14.41L6.08 -14.41A14.49 14.49 0 0 0 14.41 -0.17L14.41 6.08A14.49 14.49 0 0 0 0.17 14.41L-6.08 14.41A14.49 14.49 0 0 0 -14.41 0.17L-14.41 -6.08A14.49 14.49 0 0 0 -0.17 -14.41Z M0 -12.42A14.49 14.49 0 0 0 12.42 0A14.49 14.49 0 0 0 0 12.42A14.49 14.49 0 0 0 -12.42 0A14.49 14.49 0 0 0 0 -12.42Z" />
+        </svg>
+        Veil
+      </a>
+      <nav aria-label="On this page">
+        <a href="#how">How it works</a>
+        <a href="#private">Private</a>
+        <a href="#next">What's next</a>
+        <a href="https://github.com/thereal-awetoby/veil">GitHub</a>
+      </nav>
+      <a class="button small" href="app/">Use app</a>
+    </header>
+
+    <main>
+      <section class="stop middle first" id="top">
+        <div class="rest">
+          <div class="words">
+            <h1>Fixed rates on STRK</h1>
+            <p>Lock STRK or xSTRK today and know what comes back, and when. From your wallet, or in private.</p>
+            <div class="buttons">
+              <a class="button" href="app/">Use app</a>
+              <a class="button quiet" href="#rate">How it works</a>
+            </div>
+            <p class="note" id="now"></p>
+          </div>
+        </div>
+      </section>
+
+      <section class="stop left" id="rate">
+        <div class="rest">
+          <div class="words">
+            <h2><span>Staking rates move.</span> <span>A lock does not.</span></h2>
+            <p>What xSTRK earns changes from month to month. Veil's pool quotes a rate until a set date, and you keep the one you lock.</p>
+            <div class="pane rates" id="rates" hidden>
+              <h3>Open now</h3>
+              <ul></ul>
+              <p class="note">Pool rates on Starknet Sepolia, before fees and the size of your lock.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="stop middle" id="how">
+        <div class="rest">
+          <div class="words">
+            <h2>How the rate is fixed</h2>
+            <p>Veil splits xSTRK into two tokens.</p>
+            <dl class="pair">
+              <div>
+                <dt><span class="token">PT</span> The amount</dt>
+                <dd>Worth 1 STRK at maturity. You get it for less today, and the difference is your rate.</dd>
+              </div>
+              <div>
+                <dt><span class="token blue">YT</span> The yield</dt>
+                <dd>Collects what xSTRK earns until maturity, less a small fee.</dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+      </section>
+
+      <section class="stop left" id="private">
+        <div class="rest">
+          <div class="words">
+            <h2>Or lock it in private</h2>
+            <p>A shadow account holds the position, and nothing <span class="whole">on-chain</span> links it to your wallet.</p>
+            <div class="pane chain" data-mode="private">
+              <div class="chain-head">
+                <h3>What the chain shows</h3>
+                <div class="mode" role="group" aria-label="Mode">
+                  <button type="button" aria-pressed="false" value="public">Public</button>
+                  <button type="button" aria-pressed="true" value="private">Private</button>
+                </div>
+              </div>
+              <dl>
+                <div>
+                  <dt>Locked by</dt>
+                  <dd>
+                    <span class="in-public">0x04b1…9e21, your wallet</span>
+                    <span class="in-private">0x07c3…a4f0, a shadow account</span>
+                  </dd>
+                </div>
+                <div>
+                  <dt>Amount and time</dt>
+                  <dd>100 STRK, 12:04</dd>
+                </div>
+                <div>
+                  <dt>Linked to your wallet</dt>
+                  <dd>
+                    <span class="in-public">Yes</span>
+                    <span class="in-private">No</span>
+                  </dd>
+                </div>
+              </dl>
+              <p class="note">Amounts and timing stay public, and the app warns you when they could give you away.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="stop left" id="app">
+        <div class="rest">
+          <div class="words">
+            <h2>On your desktop and your phone</h2>
+            <p>Lock a rate, see what your position is worth now, sell early, or redeem at maturity. It runs in the browser with wallets such as Ready, Braavos and Xverse.</p>
+            <div class="buttons">
+              <a class="button" href="app/">Use app</a>
+            </div>
+          </div>
+          <figure class="screen">
+            <picture>
+              <source media="(orientation: portrait)" srcset="/src/landing/screens/app-tall.avif" width="720" height="1332" />
+              <img src="/src/landing/screens/app.avif" alt="Veil on a desktop: 100 STRK locked becomes 102.81 STRK on 30 June 2027, a fixed rate of 5.49% a year." width="1440" height="900" loading="lazy" decoding="async" />
+            </picture>
+          </figure>
+          <figure class="screen second">
+            <img src="/src/landing/screens/app-tall.avif" alt="Veil on a phone, locking 10 STRK until 30 June 2027." width="720" height="1332" loading="lazy" decoding="async" />
+          </figure>
+        </div>
+      </section>
+
+      <section class="stop right" id="next">
+        <div class="rest">
+          <div class="words">
+            <p class="soon">In the works</p>
+            <h2>More assets</h2>
+            <p>Fixed rates on Endur's Bitcoin tokens and on Vesu lending, each in a market of its own. Any ERC-4626 vault can follow.</p>
+            <p class="note">The screen shows example figures.</p>
+          </div>
+          <figure class="screen">
+            <picture>
+              <source media="(orientation: portrait)" srcset="/src/landing/screens/markets-tall.avif" width="720" height="1231" />
+              <img src="/src/landing/screens/markets.avif" alt="A list of markets: xSTRK, xWBTC, Vesu USDC, xtBTC and Vesu ETH, each with a fixed rate and a maturity." width="1440" height="900" loading="lazy" decoding="async" />
+            </picture>
+          </figure>
+        </div>
+      </section>
+
+      <section class="stop left" id="yield">
+        <div class="rest">
+          <div class="words">
+            <p class="soon">In the works</p>
+            <h2>Trade the yield</h2>
+            <p>A market for YT with limit orders. Sell the yield now, or hold it to maturity.</p>
+            <p class="note">The screen shows example figures.</p>
+          </div>
+          <figure class="screen">
+            <picture>
+              <source media="(orientation: portrait)" srcset="/src/landing/screens/yield-tall.avif" width="720" height="1231" />
+              <img src="/src/landing/screens/yield.avif" alt="The price of the xSTRK yield over three months, beside a form that sells it." width="1440" height="900" loading="lazy" decoding="async" />
+            </picture>
+          </figure>
+        </div>
+      </section>
+
+      <section class="stop right" id="offers">
+        <div class="rest">
+          <div class="words">
+            <p class="soon">In the works</p>
+            <h2>A fuller offer board</h2>
+            <p>Sort offers by rate, date or size, change the price of your own, and see what has sold.</p>
+            <p class="note">The screen shows example figures.</p>
+          </div>
+          <figure class="screen">
+            <picture>
+              <source media="(orientation: portrait)" srcset="/src/landing/screens/offers-tall.avif" width="720" height="1231" />
+              <img src="/src/landing/screens/offers.avif" alt="Offers of PT sorted by the rate they lock, with your own offer beside them." width="1440" height="900" loading="lazy" decoding="async" />
+            </picture>
+          </figure>
+        </div>
+      </section>
+
+      <section class="stop left" id="whatif">
+        <div class="rest">
+          <div class="words">
+            <p class="soon">In the works</p>
+            <h2>What if</h2>
+            <p>Compare fixed with floating at any staking rate, for one lock or all your positions.</p>
+            <p class="note">The screen shows example figures.</p>
+          </div>
+          <figure class="screen">
+            <picture>
+              <source media="(orientation: portrait)" srcset="/src/landing/screens/whatif-tall.avif" width="720" height="1231" />
+              <img src="/src/landing/screens/whatif.avif" alt="Two lines from today to 30 June 2027: 100 STRK fixed ends at 102.81, floating at 103.69." width="1440" height="900" loading="lazy" decoding="async" />
+            </picture>
+          </figure>
+        </div>
+      </section>
+
+      <section class="stop right" id="alerts">
+        <div class="rest">
+          <div class="words">
+            <p class="soon">In the works</p>
+            <h2>Alerts</h2>
+            <p>Know when a lock is about to end, a rate moves or an offer sells, in the app, your wallet, email or Telegram.</p>
+            <p class="note">The screen shows example figures.</p>
+          </div>
+          <figure class="screen">
+            <picture>
+              <source media="(orientation: portrait)" srcset="/src/landing/screens/alerts-tall.avif" width="720" height="1231" />
+              <img src="/src/landing/screens/alerts.avif" alt="A list of alerts: 30 days left, rate moved, offer filled, new market and private position." width="1440" height="900" loading="lazy" decoding="async" />
+            </picture>
+          </figure>
+        </div>
+      </section>
+
+      <section class="stop middle last" id="try">
+        <div class="rest">
+          <div class="words">
+            <h2>Try it on testnet</h2>
+            <p>Veil runs on Starknet Sepolia, so the STRK is free. The contracts are not audited.</p>
+            <div class="buttons">
+              <a class="button" href="app/">Use app</a>
+              <a class="button quiet" href="https://faucet.starknet.io">Get test STRK</a>
+            </div>
+            <footer>
+              <a href="https://github.com/thereal-awetoby/veil">GitHub</a>
+              <a href="https://github.com/thereal-awetoby/veil#how-it-works">How it works in full</a>
+              <a href="https://sepolia.voyager.online/contract/0x07995054d72ea3c54564fc981ff2c33055781894af0ce11085b2acc8b5ac0a54">The pool on Voyager</a>
+            </footer>
+          </div>
+        </div>
+      </section>
+    </main>
+    <script type="module" src="/src/landing/main.ts"></script>
   </body>
 </html>

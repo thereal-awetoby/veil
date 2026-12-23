@@ -2,7 +2,7 @@
   "name": "Veil",
   "short_name": "Veil",
   "description": "Lock a fixed STRK rate on Endur's xSTRK.",
-  "start_url": ".",
+  "start_url": "app/",
   "scope": ".",
   "display": "standalone",
   "background_color": "#03050b",
