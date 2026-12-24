@@ -6,7 +6,7 @@ Testnet only. The contracts are not audited.
 
 ## On Sepolia
 
-The front page is at https://awetoby.asgaya.org/veil/ and the app at https://awetoby.asgaya.org/veil/app/. The first market matures on 30 June 2027:
+The front page is at https://awetoby.asgaya.org/veil/ and the app at https://awetoby.asgaya.org/veil/app/. News goes out on X at https://x.com/veilonstarknet_. The first market matures on 30 June 2027:
 
 | Contract | Address |
 |---|---|
@@ -241,4 +241,4 @@ The rates come straight from the pools in `MARKETS`. The screens in `src/landing
 
 `contracts/src/market_math.cairo`, `market.cairo` and `router.cairo` follow Pendle V2's market design and are GPL-3.0-or-later.
 
-The fonts in `app/src/fonts`, Bluu Next and Hanken Grotesk, are under the SIL Open Font License 1.1, in `OFL.txt` there.
+The fonts in `app/src/fonts`, Bluu Next and Hanken Grotesk, are under the SIL Open Font License 1.1, in `OFL.txt` there. The STRK and xSTRK logos in `app/src/tokens` belong to Starknet and Endur.

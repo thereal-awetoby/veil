@@ -1,6 +1,8 @@
 import { Component, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { APP_NAME } from './config';
+import strk from './tokens/strk.webp';
+import xstrk from './tokens/xstrk.webp';
 
 type IconProps = { size?: number };
 
@@ -117,36 +119,30 @@ export const IconOut = (p: IconProps) => (
 
 export type TokenKind = 'strk' | 'xstrk' | 'sy' | 'pt' | 'yt' | 'lp';
 
-const MARK_TEXT: Record<TokenKind, string> = { strk: '', xstrk: '', sy: 'SY', pt: 'PT', yt: 'YT', lp: 'LP' };
+/** The letter on each of Veil's own tokens. */
+const LETTER: Partial<Record<TokenKind, string>> = { sy: 'S', pt: 'P', yt: 'Y', lp: 'L' };
 
 /**
- * Token marks. PT is solid and YT is a ring: the fixed part and the part that moves.
- * STRK and xSTRK share the Starknet sparkle; xSTRK sits on teal.
+ * Token marks: STRK and xSTRK have their own logos. Veil's tokens are made from xSTRK, so each has
+ * that logo with a letter on it. PT's letter is on a solid disc and YT's in a ring: the fixed part
+ * and the part that moves.
  */
 export function TokenMark({ kind, size = 32 }: { kind: TokenKind; size?: number }) {
-  const sparkle = kind === 'strk' || kind === 'xstrk';
   return (
-    <span className={`mark mark-${kind}`} style={{ width: size, height: size }} aria-hidden="true">
-      {sparkle ? (
-        <svg viewBox="0 0 24 24" width={size * 0.55} height={size * 0.55}>
-          <path
-            d="M12 3.5c.6 4.6 3.9 7.9 8.5 8.5-4.6.6-7.9 3.9-8.5 8.5-.6-4.6-3.9-7.9-8.5-8.5 4.6-.6 7.9-3.9 8.5-8.5Z"
-            fill="currentColor"
-          />
-        </svg>
-      ) : (
-        MARK_TEXT[kind]
-      )}
-      {kind === 'xstrk' && <span className="mark-badge">x</span>}
+    <span className="mark" style={{ width: size, height: size, fontSize: size * 0.32 }} aria-hidden="true">
+      <img src={kind === 'strk' ? strk : xstrk} alt="" />
+      {LETTER[kind] && <span className={`mark-letter mark-${kind}`}>{LETTER[kind]}</span>}
     </span>
   );
 }
 
+/** PT and YT together, which is what one xSTRK splits into. */
 export function PairMark({ size = 32 }: { size?: number }) {
   return (
-    <span className="pair" aria-hidden="true">
-      <TokenMark kind="pt" size={size} />
-      <TokenMark kind="yt" size={size} />
+    <span className="mark mark-pair" style={{ width: size, height: size, fontSize: size * 0.32 }} aria-hidden="true">
+      <img src={xstrk} alt="" />
+      <span className="mark-letter mark-pt">P</span>
+      <span className="mark-letter mark-yt">Y</span>
     </span>
   );
 }
