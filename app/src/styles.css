@@ -467,78 +467,57 @@ h2 {
   font-weight: 500;
 }
 
-/* Token marks: PT is solid, YT is a ring. */
+/* Token marks: a logo and, on Veil's own tokens, a letter. PT's is solid, YT's is a ring. */
 
 .mark {
   position: relative;
   flex: none;
-  display: inline-grid;
-  place-items: center;
-  border-radius: 50%;
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
+  display: inline-block;
 }
 
-.mark-strk {
-  background: #2d3088;
-  color: #f2f1ff;
+.mark img {
+  display: block;
+  width: 100%;
+  height: 100%;
 }
 
-.mark-xstrk {
-  background: #0f5752;
-  color: #e7fffa;
-}
-
-.mark-badge {
+.mark-letter {
   position: absolute;
-  right: -3px;
-  bottom: -3px;
+  right: -14%;
+  bottom: -14%;
   display: grid;
   place-items: center;
-  width: 46%;
-  height: 46%;
+  width: 54%;
+  height: 54%;
   border-radius: 50%;
   background: var(--bone);
-  color: #0f5752;
-  font-size: 9px;
-  line-height: 1;
-  box-shadow: 0 0 0 2px #12141c;
-}
-
-.mark-sy {
-  background: var(--slate-2);
-  color: var(--ash);
-  box-shadow: inset 0 0 0 1px var(--line);
-}
-
-.mark-pt {
-  background: var(--bone);
   color: #101010;
-}
-
-.mark-lp {
-  background: var(--slate-2);
-  color: var(--bone);
-  box-shadow: inset 0 0 0 1.5px var(--accent);
+  padding-top: 0.08em;
+  font-weight: 700;
+  line-height: 1;
+  box-shadow: 0 0 0 1.5px #12141c;
 }
 
 .mark-yt {
-  background: rgb(10 12 18 / 0.55);
+  background: #12141c;
   color: var(--bone);
-  box-shadow: inset 0 0 0 1.5px var(--bone);
-}
-
-.pair {
-  display: inline-flex;
-  flex: none;
-}
-
-.pair .mark + .mark {
-  margin-left: -6px;
   box-shadow:
-    inset 0 0 0 1.5px var(--bone),
-    0 0 0 2px #12141c;
+    inset 0 0 0 1.25px var(--bone),
+    0 0 0 1.5px #12141c;
+}
+
+.mark-lp,
+.mark-sy {
+  background: #12141c;
+  color: var(--accent);
+  box-shadow:
+    inset 0 0 0 1.25px var(--accent),
+    0 0 0 1.5px #12141c;
+}
+
+.mark-pair .mark-pt {
+  right: auto;
+  left: -14%;
 }
 
 /* Action panel */
