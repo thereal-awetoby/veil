@@ -61,6 +61,12 @@ export function rawText(e: unknown): string {
   return parts.filter((part) => part !== undefined && part !== '').map(String).join('\n').slice(0, 3000);
 }
 
+/** The wallet failed without a reason (163 in the Wallet API), or does not know the request (-32601). */
+export function walletCannot(e: unknown): boolean {
+  const { code, message } = (e ?? {}) as { code?: unknown; message?: unknown };
+  return code === 163 || code === -32601 || /UNKNOWN_ERROR|method not found/i.test(String(message ?? ''));
+}
+
 /** An error in plain words. */
 export function errorText(e: unknown): string {
   const { message, data } = (e ?? {}) as { message?: unknown; data?: unknown };
