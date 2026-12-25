@@ -24,7 +24,7 @@ import {
   type MarketState,
   type Month,
 } from './lib/chain';
-import { CANCELLED, Stop, answered, errorText, rawText } from './lib/errors';
+import { CANCELLED, Stop, answered, errorText, rawText, walletCannot } from './lib/errors';
 import { isPlanned } from './lib/open';
 import { offersPrivate, readPrivateBalances, resolveShadow, walletApi, type Shadow } from './lib/private';
 import { ONE, formatDate, formatPlain, formatRate, formatUnits, shortAddress } from './lib/units';
@@ -117,6 +117,8 @@ export function App() {
   const [api, setApi] = useState<string[] | null>(null);
   const [shadow, setShadow] = useState<Shadow | null>(null);
   const [resolving, setResolving] = useState(false);
+  /** The wallet says it offers private mode but could not open it: what to send along when asking for help. */
+  const [notOpened, setNotOpened] = useState<string | null>(null);
   const [privateBalances, setPrivateBalances] = useState<PrivateBalances | null>(null);
   const [readingPrivate, setReadingPrivate] = useState(false);
 
@@ -367,6 +369,7 @@ export function App() {
     setResolving(false);
     setMode('public');
     setShadow(null);
+    setNotOpened(null);
     setPrivateBalances(null);
     setAdded(null);
   }, []);
@@ -530,11 +533,19 @@ export function App() {
         const found = await answered(resolveShadow(account));
         if (!wanted()) return;
         setShadow(found);
+        setNotOpened(null);
         setStatus(null);
       }
       setMode('private');
     } catch (e) {
-      if (wanted()) setStatus({ tone: 'error', text: errorText(e), details: report('Opening private mode', e) });
+      if (!wanted()) return;
+      const details = report('Opening private mode', e);
+      if (walletCannot(e)) {
+        // Wallets list what they support for every network at once, so only asking shows that it fails on this one.
+        setStatus(null);
+        setNotOpened(details);
+        setDialog('no-private');
+      } else setStatus({ tone: 'error', text: errorText(e), details });
     } finally {
       if (wanted()) setResolving(false);
     }
@@ -742,6 +753,7 @@ export function App() {
   const atHome = every.find((p) => p.market === home);
   const unopened = MARKETS.filter(isPlanned).filter((c) => !markets.some((m) => m.yt === c.yt));
   const bigFlow = status?.flow?.mode === 'private' && large ? status.flow : null;
+  const inXverse = /xverse/i.test(wallet?.name ?? '');
   // A phone that goes to sleep halfway takes the wallet's proof with it.
   const awake = useAwake(status?.flow?.mode === 'private');
 
@@ -947,7 +959,9 @@ export function App() {
           <AccountDetails address={user} />
           <dl className="facts wallet-facts">
             <Fact term="Network">{onChain ? NETWORK_NAME : (otherChain ?? 'Another network')}</Fact>
-            <Fact term="Private mode">{api === null ? 'Checking…' : offersPrivate(api) ? 'Supported' : 'Not in this wallet yet'}</Fact>
+            <Fact term="Private mode">
+              {api === null ? 'Checking…' : notOpened ? 'Did not open' : offersPrivate(api) ? 'Supported' : 'Not in this wallet yet'}
+            </Fact>
           </dl>
           <button type="button" className="pill" onClick={() => void disconnect()}>
             Disconnect
@@ -963,31 +977,59 @@ export function App() {
 
       {dialog === 'no-private' && (
         <Sheet title="Private mode" onClose={() => setDialog(null)}>
-          <p className="sheet-text">
-            Private mode needs a wallet with Starknet Wallet API {PRIVATE_WALLET_API}, such as Ready or Xverse.
-            {wallet ? ` ${wallet.name} does not offer it yet.` : ''}
-          </p>
+          {notOpened ? (
+            <>
+              <p className="sheet-text">
+                {wallet?.name ?? 'Your wallet'} could not open private mode on {NETWORK_NAME} and gave no reason. Nothing was sent, and public
+                mode still works.
+              </p>
+              <p className="sheet-text">
+                If private balances are not switched on in the wallet yet, switch them on there and try again.
+                {!inXverse && ' Some wallets offer them on mainnet only, so Xverse is worth a try too.'}
+              </p>
+            </>
+          ) : (
+            <p className="sheet-text">
+              Private mode needs a wallet with Starknet Wallet API {PRIVATE_WALLET_API}, such as Xverse.
+              {wallet ? ` ${wallet.name} does not offer it yet.` : ''}
+            </p>
+          )}
           <dl className="facts wallet-facts">
             {walletFacts().map(([name, value]) => (
               <Fact key={name} term={name}>
                 {value}
               </Fact>
             ))}
-            <Fact term="Needed">{PRIVATE_WALLET_API} or later</Fact>
+            {!notOpened && <Fact term="Needed">{PRIVATE_WALLET_API} or later</Fact>}
           </dl>
           <div className="sheet-actions">
-            {onPhone() && (
+            {onPhone() && !inXverse && (
               <a className="pill accent" href={xverseBrowserLink()}>
                 Open this page in Xverse
               </a>
             )}
+            {notOpened && (
+              <button
+                type="button"
+                className="pill"
+                onClick={() => {
+                  setDialog(null);
+                  void chooseMode('private');
+                }}
+              >
+                Try again
+              </button>
+            )}
             <CopyButton
-              text={[`Veil on ${NETWORK_NAME}, private mode`, ...walletFacts().map(([name, value]) => `${name}: ${value}`)].join('\n')}
+              text={
+                notOpened ??
+                [`Veil on ${NETWORK_NAME}, private mode`, ...walletFacts().map(([name, value]) => `${name}: ${value}`)].join('\n')
+              }
               label="Copy these details"
               done="Copied"
             />
           </div>
-          <Privacy />
+          {!notOpened && <Privacy />}
         </Sheet>
       )}
 
