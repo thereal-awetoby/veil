@@ -1,6 +1,6 @@
 # Veil
 
-Veil gives a fixed STRK rate on Endur's xSTRK, on Starknet. You can use it from your public wallet, or from a shadow account that is not linked to it on-chain.
+Veil gives a fixed STRK rate on Endur's xSTRK, on Starknet. You use it from your wallet. Private mode, which works from a shadow account that is not linked to your wallet on-chain, is coming to mainnet.
 
 Testnet only. The contracts are not audited.
 
@@ -30,7 +30,7 @@ The first deployment, from earlier on 18 December 2026, is retired. Its pool is 
 - **The rate you lock** is the pool's rate less three things: the size of your lock, which moves the price, the pool's fee, and a small margin kept back in case the price moves while you sign, which comes back as xSTRK. The Lock form shows all three before you sign, and the calculator compares what an amount locks at every maturity.
 - **Router.** Users pay in STRK or xSTRK and get PT, YT, LP or xSTRK back. SY never stays in their wallet. When buying, whatever the pool did not need comes back as xSTRK. Buying and selling YT are flash swaps through the pool.
 - **Offer board.** PT holders list PT at a fixed STRK price and buyers take it, in part or in full. This gives a fixed rate when the pool is thin.
-- **Private mode.** A STRK20 shadow account does the same calls, funded from your private balance in the privacy pool. It holds the positions, and exits go back to your private balance. You add to that from your wallet, and can send it back there. Nothing on-chain links the shadow account to your wallet, but its balances, calls, amounts and timing are public, so adding an amount and locking the same one right after can give it away. The app warns about that. It needs a wallet that offers Starknet Wallet API 0.10.4 on the network in use. Ready X lists it, but could not open private mode on Sepolia when tried on 25 December 2026. When a wallet fails like that, the app says so and suggests Xverse.
+- **Private mode.** A STRK20 shadow account does the same calls, funded from your private balance in the privacy pool. It holds the positions, and exits go back to your private balance. You add to that from your wallet, and can send it back there. Nothing on-chain links the shadow account to your wallet, but its balances, calls, amounts and timing are public, so adding an amount and locking the same one right after can give it away. The app warns about that. It needs a wallet that offers Starknet Wallet API 0.10.4 on the network in use. Ready X lists it, but could not open private mode on Sepolia when tried on 25 December 2026. So private mode is switched off for now: choosing it says that it is coming to mainnet. `PRIVATE_OPEN` in `app/src/config.ts` switches it on.
 
 Rates are in STRK, not dollars.
 
@@ -161,7 +161,7 @@ When the owner wallet is connected, the Market tab shows owner controls: pause o
 - **An audit.** The contracts are not audited.
 - **A low cap.** Start with a small `supply_cap` and raise it as the contracts prove out.
 - **Monitoring.** Point the monitor below at the mainnet addresses and a mainnet RPC, and run it from something that is always on. GitHub's schedule leaves gaps of hours.
-- **The app.** Set the mainnet addresses in `MARKETS`, the owner, SY and class hashes in `OPENING`, `ANONYMIZER_ADDRESS`, `NETWORK_NAME`, `CHAIN_ID`, `EXPLORER_URL` and an RPC that serves events and old blocks. Set `RATE_SOURCE` and `RETIRED` to `null` and leave `FAUCET_URL` empty.
+- **The app.** Set the mainnet addresses in `MARKETS`, the owner, SY and class hashes in `OPENING`, `ANONYMIZER_ADDRESS`, `NETWORK_NAME`, `CHAIN_ID`, `EXPLORER_URL` and an RPC that serves events and old blocks. Set `RATE_SOURCE` and `RETIRED` to `null` and leave `FAUCET_URL` empty. When private mode has worked in a real wallet there, set `PRIVATE_OPEN` to `true` and take “Coming to mainnet” out of `app/index.html` and this file.
 
 ### Emergencies
 
