@@ -191,5 +191,11 @@ export const ANONYMIZER_ADDRESS = '0x010a2285310c107c731d997afc147afb7495daff639
  */
 export const DAPP_NAME = 'veil-fixed-xstrk';
 
+/**
+ * Private mode is built, but waits for mainnet, where wallets support private balances first. While
+ * this is false, choosing Private says so and opens nothing.
+ */
+export const PRIVATE_OPEN: boolean = false;
+
 /** Wallet API version with STRK20 shadow accounts. */
 export const PRIVATE_WALLET_API = '0.10.4';

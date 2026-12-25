@@ -1,7 +1,7 @@
 import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { STRK20_ACTION } from 'starknet';
 import { ActionPanel, Fact, type ActionProps, type ActionSub, type ActionTab, type Mode, type PrivateBalances, type Run } from './Actions';
-import { EXPLORER_URL, FAUCET_URL, MARKETS, NETWORK_NAME, PRIVATE_WALLET_API, SIMULATED_APY } from './config';
+import { EXPLORER_URL, FAUCET_URL, MARKETS, NETWORK_NAME, PRIVATE_OPEN, PRIVATE_WALLET_API, SIMULATED_APY } from './config';
 import { Calculator } from './Calculator';
 import type { Activity } from './History';
 import { Market } from './Market';
@@ -87,7 +87,7 @@ type Status = {
   /** Offers the Portfolio, where the result is. */
   portfolio?: boolean;
 };
-type Dialog = 'wallets' | 'account' | 'no-private' | 'about' | 'privacy' | null;
+type Dialog = 'wallets' | 'account' | 'private-later' | 'no-private' | 'about' | 'privacy' | null;
 
 export function App() {
   const [wallets, setWallets] = useState<Wallet[]>(() => [...walletStore.getWallets()]);
@@ -516,6 +516,7 @@ export function App() {
       return;
     }
     if (mode === 'private') return;
+    if (!PRIVATE_OPEN) return setDialog('private-later');
     if (!account || !wallet) return openConnect();
     const turn = {};
     asking.current = turn;
@@ -960,7 +961,15 @@ export function App() {
           <dl className="facts wallet-facts">
             <Fact term="Network">{onChain ? NETWORK_NAME : (otherChain ?? 'Another network')}</Fact>
             <Fact term="Private mode">
-              {api === null ? 'Checking…' : notOpened ? 'Did not open' : offersPrivate(api) ? 'Supported' : 'Not in this wallet yet'}
+              {!PRIVATE_OPEN
+                ? 'Coming to mainnet'
+                : api === null
+                  ? 'Checking…'
+                  : notOpened
+                    ? 'Did not open'
+                    : offersPrivate(api)
+                      ? 'Supported'
+                      : 'Not in this wallet yet'}
             </Fact>
           </dl>
           <button type="button" className="pill" onClick={() => void disconnect()}>
@@ -972,6 +981,22 @@ export function App() {
       {dialog === 'about' && (
         <Sheet title="How Veil works" onClose={() => setDialog(null)}>
           <About expiry={market?.expiry ?? null} live={pool !== null} many={markets.length > 1} />
+        </Sheet>
+      )}
+
+      {dialog === 'private-later' && (
+        <Sheet title="Private mode" onClose={() => setDialog(null)}>
+          <p className="sheet-text">
+            <strong>Coming to mainnet.</strong> Lock a rate from a shadow account, and nothing on-chain links it to your
+            wallet.
+          </p>
+          <p className="sheet-text">
+            It uses the private balance in your wallet, and wallets support that on mainnet first. Until then, Veil works
+            in public mode.
+          </p>
+          <button type="button" className="pill accent" onClick={() => setDialog(null)}>
+            Stay in public mode
+          </button>
         </Sheet>
       )}
 
@@ -1356,8 +1381,9 @@ function About({ expiry, live, many }: { expiry: number | null; live: boolean; m
         the PT, and swap fees.
       </p>
       <p className="sheet-text">
-        <strong>Private mode.</strong> A shadow account funded from your private balance makes the same calls. Nothing
-        on-chain links it to your wallet, but its balances and activity are public.
+        <strong>Private mode{PRIVATE_OPEN ? '' : ', coming to mainnet'}.</strong> A shadow account funded from your
+        private balance makes the same calls. Nothing on-chain links it to your wallet, but its balances and activity
+        are public.
       </p>
       <p className="sheet-text">
         <strong>Rates are in STRK, not dollars.</strong> What you get back is fixed in STRK. Its dollar value moves with
